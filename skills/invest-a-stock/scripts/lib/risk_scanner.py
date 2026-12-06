@@ -93,9 +93,10 @@ def scan_financial_risks(
             r = by_year[y]
             ocf = _ocf(r)
             np_v = coalesce_field(r, "n_income_attr_p", "net_profit", "netprofit")
+            np_label = "归母净利润" if safe_float(r.get("n_income_attr_p")) is not None else "净利润"
             if ocf is not None and np_v is not None and np_v > 0:
                 ratio = ocf / np_v
-                qual_parts.append(f"{y}: OCF/净利润={ratio:.2f}")
+                qual_parts.append(f"{y}: OCF/{np_label}={ratio:.2f}")
                 low_flags.append(ratio < 0.6)
         qual_trig = len(low_flags) == 2 and all(low_flags)
         detail = "覆盖关系：" + "；".join(qual_parts) if qual_parts else "缺少 OCF/净利润字段"
@@ -151,10 +152,11 @@ def scan_financial_risks(
 
     pd_v = safe_float(latest.get("profit_dedt"))
     np_v = coalesce_field(latest, "n_income_attr_p", "net_profit", "netprofit")
+    np_label = "归母净利润" if safe_float(latest.get("n_income_attr_p")) is not None else "净利润"
     if pd_v is not None and np_v is not None and np_v > 0:
         ratio = pd_v / np_v
         ded_trig = ratio < 0.7
-        ded_detail = f"扣非/净利润 = {ratio:.2f}（{latest.get('end_date')}）"
+        ded_detail = f"扣非/{np_label} = {ratio:.2f}（{latest.get('end_date')}）"
     else:
         ded_trig, ded_detail = False, "扣非或净利润字段不足"
     signals.append(_signal("deducted_profit_divergence", "扣非大幅背离", "financial",
@@ -216,9 +218,11 @@ def scan_business_risks(
     if len(annual) >= 2:
         (_, m0), (_, m1) = annual[-2], annual[-1]
         gm_trig = m0 > m1 and (m0 - m1) > 3
-        gm_detail = f"毛利率 {annual[-2][0]}→{annual[-1][0]}: {m0:.2f}%→{m1:.2f}%"
+        # R23：序列仅含年报行；标题/字段明确年报口径，避免把 9M 累计当年度。
+        gm_detail = (f"毛利率年报口径 {annual[-2][0]}→{annual[-1][0]}: "
+                     f"{m0:.2f}%→{m1:.2f}%")
     else:
-        gm_detail = "毛利率年度数据不足 2 年"
+        gm_detail = "毛利率年报不足 2 年（季报/半年报不冒充年度）"
     signals.append(_signal("gross_margin_decline", "毛利率下降", "business",
                              triggered=gm_trig, severity="中", detail=gm_detail, auto=True))
 
@@ -501,14 +505,15 @@ def ocf_np_divergence_flag(financials: list[dict]) -> dict[str, Any]:
     ocf = _ocf(latest)
     # coalesce_field preserves legal 0.0 (unlike `or` chains)
     np_ = coalesce_field(latest, "n_income_attr_p", "net_profit", "netprofit")
+    np_label = "归母净利润" if safe_float(latest.get("n_income_attr_p")) is not None else "净利润"
     if ocf is None or np_ is None:
-        return {"triggered": False, "detail": "OCF 或净利润字段缺失"}
+        return {"triggered": False, "detail": "OCF 或归母净利润字段缺失"}
     if np_ == 0:
-        return {"triggered": False, "detail": "净利润为 0，跳过背离检测"}
+        return {"triggered": False, "detail": f"{np_label}为 0，跳过背离检测"}
     ratio = ocf / np_
     triggered = (np_ > 0 and ratio < 0.6) or (np_ < 0 and ocf > 0)  # 0.6 阈值与 scan_financial_risks L83 一致
     return {
         "triggered": triggered,
-        "detail": f"最新期 OCF/净利润 = {ratio:.2f}（OCF={ocf:.0f}, NP={np_:.0f}；覆盖关系，非质量结论）",
+        "detail": f"最新期 OCF/{np_label} = {ratio:.2f}（OCF={ocf:.0f}, NP={np_:.0f}；覆盖关系，非质量结论）",
         "ratio": round(ratio, 3),
     }

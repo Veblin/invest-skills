@@ -12,6 +12,7 @@ ensure_skills_lib_on_path()
 from snapshot_core import digest as _core_digest  # noqa: E402
 from snapshot_core import sealed_hash as _core_sealed_hash  # noqa: E402
 
+from .financial_periods import select_financial_rows
 from .json_util import json_default
 
 
@@ -307,11 +308,89 @@ def _written_decimals(value: object) -> int:
         return 0
 
 
+def disclosed_view(collection: dict) -> dict:
+    """派生视图：标记未来公告行与未选中的同报告期修订行。
+
+    与 `research_context.select_financial_rows` 共用同一实现；封存 collection
+    保持不可变，标记行**保留原下标**，使 facts 的 source_path 不会因过滤而
+    错位。`verify_facts` 读到：
+      - ``_undisclosed`` → 研究截止时尚未公告（未来信息）；
+      - ``_unselected`` → 不是截止前选定的最新修订/报告期不可识别。
+    """
+    if not isinstance(collection, dict):
+        return collection
+    dims = collection.get("dimensions")
+    if not isinstance(dims, list):
+        return collection
+    selection = select_financial_rows(collection)
+    skipped = {item.get("idx"): item for item in selection["skipped"]
+               if isinstance(item.get("idx"), int)}
+    unselected = {
+        idx for rev in selection["revisions"]
+        for idx in rev.get("unselected_idxs") or []
+    }
+    if not skipped and not unselected:
+        return collection
+    changed = False
+    new_dims: list = []
+    for dim in dims:
+        if not isinstance(dim, dict) or dim.get("dimension") != "financials":
+            new_dims.append(dim)
+            continue
+        rows = dim.get("data")
+        if not isinstance(rows, list):
+            new_dims.append(dim)
+            continue
+        new_rows: list = []
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                new_rows.append(row)
+                continue
+            # 幂等：已标记的派生视图行保持原标记，不再重新竞争/改写类型。
+            if row.get("_undisclosed") or row.get("_unselected"):
+                new_rows.append(row)
+                continue
+            reason = (skipped.get(idx) or {}).get("reason", "")
+            if idx in skipped:
+                marker = "_undisclosed" if "晚于研究截止" in reason else "_unselected"
+                new_rows.append({
+                    "end_date": row.get("end_date"),
+                    "ann_date": row.get("ann_date"),
+                    marker: True,
+                    "_reason": reason or "该行不可用于当前研究截止",
+                })
+                changed = True
+            elif idx in unselected:
+                new_rows.append({
+                    "end_date": row.get("end_date"),
+                    "ann_date": row.get("ann_date"),
+                    "_unselected": True,
+                    "_reason": "同一报告期有截止前更新的公告修订",
+                })
+                changed = True
+            else:
+                new_rows.append(row)
+        new_dims.append({**dim, "data": new_rows})
+    return {**collection, "dimensions": new_dims} if changed else collection
+
+
+def _selection_marker_error(node) -> str | None:
+    if not isinstance(node, dict):
+        return None
+    if node.get("_undisclosed"):
+        return "该报告期在生成研究截止时尚未公告（未来信息不得进入事实底稿）"
+    if node.get("_unselected"):
+        reason = node.get("_reason") or "不是截止前选定的最新修订"
+        return f"该行不可用于当前研究截止：{reason}"
+    return None
+
+
 def verify_facts(sections: list[dict], collection: dict) -> list[str]:
     """Check declared engine fact values against the sealed collection.
 
     External facts carry source_url and still need manual original-document review.
     Formula facts may name a source_path plus explicit source_scale.
+    研究截止后才公告的行在 ``disclosed_view`` 中被标记，引用即报未来信息。
     """
     root = dict(collection)
     root["dimension_by_name"] = {
@@ -332,7 +411,13 @@ def verify_facts(sections: list[dict], collection: dict) -> list[str]:
             node = root
             try:
                 for part in str(path).split("."):
+                    marker_error = _selection_marker_error(node)
+                    if marker_error:
+                        raise TypeError(marker_error)
                     node = node[int(part)] if isinstance(node, list) else node[part]
+                marker_error = _selection_marker_error(node)
+                if marker_error:
+                    raise TypeError(marker_error)
                 if isinstance(node, bool):
                     raise TypeError("布尔值不是数值来源")
                 observed = float(node) * float(fact.get("source_scale", 1))

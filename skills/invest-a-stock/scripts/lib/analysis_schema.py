@@ -47,6 +47,14 @@ _EVIDENCE_RE = EVIDENCE_LABEL_RE
 # 标签指向的字段是否真实存在于当次采集——那需要 report 期把 collection 注入校验
 # （见 v0.3.1 requirements AH 后续项）。
 #
+# v0.3.3 W1 可选证据协议（向后兼容）：
+#   - 段级 `read_evidence[]`：一手材料的读取状态（not_attempted/attempt_failed/
+#     partial_read/full_read）与字段级抽取状态（extracted/not_disclosed/
+#     unverified），须给出源、披露期、读取时点、页/段定位，并绑定本段 fact。
+#   - `facts[].verification`：外部数值核实状态；verified 须有 publisher/as_of/
+#     sample/location/read_at 与 source_url/source_path。
+#   结构校验在此；跨文本一致性由 `lib/report_semantics.py` 消费同一协议。
+#
 # 2026-09-18 review #3：本组闸门此前**在生产路径恒不触发**——schema 文档（SKILL.md）
 # 没有 facts 键、四个 agent prompt 教的是 `[事实: F{n}]` 而这里只认 `[[F{n}]]`、
 # 且没有任何生产者写 analysis.json 的 facts。三处不一致已统一为 prompt 的书写形态
@@ -257,6 +265,94 @@ def _validate_facts(sec: dict) -> tuple[list[str], set[str]]:
     return (errs, seen)
 
 
+# --- 读取证据与外部数值核验（v0.3.3 W1-3 / W1-5，可选键）--------------------
+# 二者都是**可选**协议：不带时行为与既有完全一致（向后兼容）；带时校验
+# 结构并纳入 report_semantics 的一致性检查。设计边界：
+#   - `read_evidence` 记录「这一手材料是否真的读过」：未尝试 / 尝试失败 /
+#     部分读取 / 完整读取；字段级为 已抽取 / 原文未披露 / 未核实。
+#   - `facts[].verification` 记录外部数值的核实状态；`verified` 必须同时有
+#     发布方、统计日期、样本、原文定位与实际读取时点——metadata/source_url
+#     单独存在不等于核实。
+READ_EVIDENCE_STATUSES = frozenset({"not_attempted", "attempt_failed", "partial_read", "full_read"})
+READ_EVIDENCE_FIELD_STATES = frozenset({"extracted", "not_disclosed", "unverified"})
+VERIFICATION_STATUSES = frozenset({"verified", "unverified", "pending"})
+_VERIFICATION_REQUIRED = ("publisher", "as_of", "sample", "location", "read_at")
+
+
+def _validate_read_evidence(sec: dict, known: set[str]) -> list[str]:
+    raw = sec.get("read_evidence")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        return ["read_evidence:必须为数组"]
+    errs: list[str] = []
+    for i, entry in enumerate(raw):
+        label = f"read_evidence[{i}]"
+        if not isinstance(entry, dict):
+            errs.append(f"{label}:必须是对象")
+            continue
+        status = str(entry.get("status") or "").strip()
+        if status not in READ_EVIDENCE_STATUSES:
+            errs.append(f"{label}:status 非法（{status or '空'}）")
+            continue
+        if status != "not_attempted":
+            if not (entry.get("source_url") or entry.get("source_path")):
+                errs.append(f"{label}:非未尝试状态须有 source_url 或 source_path")
+            if not entry.get("fetched_at"):
+                errs.append(f"{label}:非未尝试状态须有 fetched_at")
+        if status in ("partial_read", "full_read"):
+            if not entry.get("location"):
+                errs.append(f"{label}:部分/完整读取须有 location")
+            if not entry.get("period"):
+                errs.append(f"{label}:部分/完整读取须有 period")
+        fields = entry.get("fields")
+        if fields is not None:
+            if not isinstance(fields, dict):
+                errs.append(f"{label}:fields 必须为对象")
+            else:
+                for key, state in fields.items():
+                    if state not in READ_EVIDENCE_FIELD_STATES:
+                        errs.append(f"{label}:fields[{key}] 状态非法（{state!r}）")
+        fact_ids = entry.get("fact_ids")
+        if fact_ids is not None:
+            if not isinstance(fact_ids, list) or any(not isinstance(x, str) for x in fact_ids):
+                errs.append(f"{label}:fact_ids 必须为字符串数组")
+            elif known:
+                dangling = [x for x in fact_ids if x not in known]
+                if dangling:
+                    errs.append(f"{label}:fact_ids 引用本段不存在的 fact: {', '.join(dangling)}")
+    return errs
+
+
+def _validate_fact_verification(sec: dict) -> list[str]:
+    facts = sec.get("facts")
+    if not isinstance(facts, list):
+        return []
+    errs: list[str] = []
+    for i, fact in enumerate(facts):
+        if not isinstance(fact, dict) or "verification" not in fact:
+            continue
+        label = f"facts[{i}]({fact.get('id') or '?'})"
+        ver = fact.get("verification")
+        if not isinstance(ver, dict):
+            errs.append(f"{label}:verification 必须为对象")
+            continue
+        status = str(ver.get("status") or "").strip()
+        if status not in VERIFICATION_STATUSES:
+            errs.append(f"{label}:verification.status 非法（{status or '空'}）")
+            continue
+        if status != "verified":
+            continue
+        missing = [k for k in _VERIFICATION_REQUIRED if not ver.get(k)]
+        if not (ver.get("source_url") or ver.get("source_path")):
+            missing.append("source_url/source_path")
+        if missing:
+            errs.append(
+                f"{label}:verification=verified 但缺 {', '.join(missing)}"
+                "（元数据齐全不等于数字已核）")
+    return errs
+
+
 def _validate_fact_refs(sec: dict, known: set[str]) -> list[str]:
     """``[事实: F1]`` 引用完整性：必须在本段 facts 内存在。
 
@@ -404,6 +500,8 @@ def _validate_one(sec: dict) -> list[str]:
     if not errs:
         fact_errs, known_ids = _validate_facts(sec)
         errs.extend(fact_errs)
+        errs.extend(_validate_read_evidence(sec, known_ids))
+        errs.extend(_validate_fact_verification(sec))
         for k in ("facts_md", "analysis_md"):
             try:
                 render_markdown(sec[k])

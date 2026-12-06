@@ -82,6 +82,15 @@ class MDANarrativeCard:
     asset_turnover_change: Optional[float]
     narrative_slot: str
     generated_at: str
+    # v0.3.3 W1-2：同报告期比较与分母口径（向后兼容，旧快照无这些键）
+    operating_cashflow_prior: Optional[float] = None
+    net_profit_prior: Optional[float] = None
+    cashflow_coverage: Optional[float] = None
+    cashflow_coverage_prior: Optional[float] = None
+    cashflow_trend_hint: str = ""
+    net_profit_caliber: str = ""
+    net_profit_total: Optional[float] = None
+    net_profit_attr: Optional[float] = None
 
 
 # ---- Template B ----
@@ -192,12 +201,20 @@ def _build_mda_card(collection: dict) -> Optional[MDANarrativeCard]:
     if not raw_data or not isinstance(raw_data, list) or len(raw_data) == 0:
         return None
 
-    # Keep only records with a parseable end_date
-    records: list[dict] = []
-    for r in raw_data:
-        ed = r.get("end_date")
-        if ed and isinstance(ed, (str, int)) and len(str(ed).strip()) >= 4:
-            records.append(r)
+    # R1：与 analysis/report/agent_facts 共用同一截止与修订选择实现——
+    # 未来公告期排除、同报告期取截止前最新修订、同公告取字段最全。
+    from .financial_periods import select_financial_rows
+
+    selected = select_financial_rows(collection)
+    if selected["rows"]:
+        records: list[dict] = [r for _idx, r in selected["rows"]]
+    else:
+        # 无 collection 维度（仅有 dims 的旧测试/调用）→ 保留原解析，不臆造截止
+        records = []
+        for r in raw_data:
+            ed = r.get("end_date")
+            if ed and isinstance(ed, (str, int)) and len(str(ed).strip()) >= 4:
+                records.append(r)
 
     if not records:
         return None
@@ -234,10 +251,22 @@ def _build_mda_card(collection: dict) -> Optional[MDANarrativeCard]:
             rev_growth = round((revenue - rev_prior) / abs(rev_prior) * 100, 2)
 
     # ---- Net profit ----
-    net_profit_val = _get(latest, "net_profit")
+    # W1-2：区分归母/合并口径。Tushare fina_indicator.net_profit 在实测数据中
+    # 与 n_income_attr_p 同值（归母）；若只有合并字段则如实标「未区分」。
+    np_attr = _get(latest, "n_income_attr_p")
+    np_total = _get(latest, "net_profit")
+    net_profit_val = np_attr if np_attr is not None else np_total
+    net_profit_caliber = (
+        "归母净利润" if np_attr is not None
+        else ("净利润（未区分归母/合并）" if np_total is not None else "")
+    )
     profit_growth: Optional[float] = None
+    np_prior: Optional[float] = None
     if net_profit_val is not None and yoy_record is not None:
-        np_prior = _get(yoy_record, "net_profit")
+        if np_attr is not None:
+            np_prior = _get(yoy_record, "n_income_attr_p")
+        else:
+            np_prior = _get(yoy_record, "net_profit")
         if np_prior is not None and abs(np_prior) > 1e-9:
             profit_growth = round((net_profit_val - np_prior) / abs(np_prior) * 100, 2)
 
@@ -261,15 +290,30 @@ def _build_mda_card(collection: dict) -> Optional[MDANarrativeCard]:
     # C1-b：只表述覆盖关系（不写「利润质量良好」类质量结论）；亏损期
     # （net_profit<=0）比值不适用——旧守卫 abs(np)>1e-9 会把亏损期算成
     # 「良好」（ocf=-10 亦 > np*1.1=-110）。
+    # W1-2：OCF 与利润必须取自**同一报告期行**（latest / yoy_record），
+    # 并输出当期与上年同期覆盖比及趋势；趋势与水平是两件事，分别给出。
     ocf = _get(latest, "n_cashflow_act", "ocf")
+    ocf_prior = _get(yoy_record, "n_cashflow_act", "ocf") if yoy_record is not None else None
+    coverage = (ocf / net_profit_val) if (
+        ocf is not None and net_profit_val is not None and net_profit_val > 0) else None
+    coverage_prior = (ocf_prior / np_prior) if (
+        ocf_prior is not None and np_prior is not None and np_prior > 0) else None
     cq_hint = ""
-    if ocf is not None and net_profit_val is not None and net_profit_val > 0:
+    if coverage is not None:
         if ocf > net_profit_val * 1.1:
             cq_hint = "覆盖充分"
         elif ocf >= net_profit_val * 0.9:
             cq_hint = "基本覆盖"
         else:
             cq_hint = "覆盖偏低"
+    trend_hint = ""
+    if coverage is not None and coverage_prior is not None:
+        if coverage < coverage_prior - 0.01:
+            trend_hint = "下降"
+        elif coverage > coverage_prior + 0.01:
+            trend_hint = "上升"
+        else:
+            trend_hint = "基本持平"
 
     # ---- ROE ----
     roe = _get(latest, "roe")
@@ -313,6 +357,14 @@ def _build_mda_card(collection: dict) -> Optional[MDANarrativeCard]:
         asset_turnover_change=at_change,
         narrative_slot="[待 Claude 填充管理层论述解读]",
         generated_at=now_iso,
+        operating_cashflow_prior=ocf_prior,
+        net_profit_prior=np_prior,
+        cashflow_coverage=coverage,
+        cashflow_coverage_prior=coverage_prior,
+        cashflow_trend_hint=trend_hint,
+        net_profit_caliber=net_profit_caliber,
+        net_profit_total=np_total,
+        net_profit_attr=np_attr,
     )
 
 
@@ -411,7 +463,16 @@ def _build_sentiment_card(collection: dict) -> Optional[SentimentCard]:
     now_iso = datetime.now(timezone.utc).isoformat()
 
     # ---- Rating distribution ----
+    from .financial_periods import cutoff_date
+
+    cutoff = cutoff_date(collection)
     ratings = summary.get("latest_ratings", [])
+    if cutoff:
+        ratings = [
+            r for r in ratings
+            if not str(r.get("report_date") or "").strip()
+            or str(r.get("report_date")).replace("-", "") <= cutoff
+        ]
     rating_dist: dict[str, int] = {"买入": 0, "增持": 0, "中性": 0, "减持": 0}
     for r in ratings:
         rating_str = str(r.get("rating", ""))
@@ -426,6 +487,12 @@ def _build_sentiment_card(collection: dict) -> Optional[SentimentCard]:
 
     # ---- EPS forecasts ----
     eps_forecasts = summary.get("eps_forecasts", [])
+    if cutoff:
+        eps_forecasts = [
+            e for e in eps_forecasts
+            if not str(e.get("as_of") or "").strip()
+            or str(e.get("as_of")).replace("-", "") <= cutoff
+        ]
     eps_mean: Optional[float] = None
     eps_high: Optional[float] = None
     eps_low: Optional[float] = None
@@ -433,7 +500,12 @@ def _build_sentiment_card(collection: dict) -> Optional[SentimentCard]:
     if eps_forecasts:
         first = eps_forecasts[0]
         eps_mean = first.get("avg_eps")
-        eps_count = first.get("n_analysts", 0)
+        # 机构数优先取去重后的 n_orgs（记录数 n_analysts 可能把同一机构的多条
+        # 研报重复计数）；旧快照无 n_orgs → 回退记录数。
+        raw_count = first.get("n_orgs")
+        if raw_count is None:
+            raw_count = first.get("n_analysts")
+        eps_count = int(raw_count) if raw_count is not None else 0
         eps_high = first.get("max_eps")
         eps_low = first.get("min_eps")
     # NOTE: Intentionally NOT falling back to target_price_range (CNY stock price) — units differ.

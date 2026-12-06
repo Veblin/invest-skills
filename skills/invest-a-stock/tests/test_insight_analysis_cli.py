@@ -60,9 +60,15 @@ def test_insight_report_writes_same_generation_analysis_sidecar(_invest, tmp_pat
     assert json.loads(sidecar.read_text(encoding="utf-8")) == _ANALYSIS
 
     md = report.read_text(encoding="utf-8")
-    assert "## 分析合成（Claude 撰写）" in md
+    assert "## 分析合成（模型撰写）" in md
     assert _ANALYSIS[0]["title"] in md
-    assert "分析合成：** 已注入（1 段）" in md
+    # 两条状态轴：研究分析已提供；引擎检查另有自己的轴，不合并成「分析完成」。
+    assert "研究分析：** 已提供（模型撰写，1 段）" in md
+    assert "分析完成" not in md
+    # 有分析注入时引擎材料整体下沉，全部保留在可展开的审计资料里。
+    assert "引擎自动检查（采集截止时的资料）" in md
+    assert "<details><summary>展开：引擎结论" in md
+    assert md.index("## 分析合成（模型撰写）") < md.index("## 引擎自动检查")
 
     manifest = json.loads(
         report.with_suffix(".report.json").read_text(encoding="utf-8"))
@@ -76,7 +82,9 @@ def test_insight_report_without_analysis_keeps_contract(_invest, tmp_path):
     assert not report.with_suffix(".analysis.json").exists()
     md = report.read_text(encoding="utf-8")
     assert "## 分析合成" not in md
-    assert "分析合成：** 未注入（仅引擎结论）" in md
+    assert "研究分析：** 尚未提供（仅数据与规则状态）" in md
+    assert "研究分析尚未提供" in md
+    assert "分析完成" not in md
     for suffix in (".facts.json", ".insight.json", ".report.json"):
         assert report.with_suffix(suffix).is_file()
 
@@ -216,7 +224,8 @@ def test_empty_analysis_array_is_treated_as_absent(_invest, tmp_path):
     assert manifest["analysis_sidecar"] is None
     md = report.read_text(encoding="utf-8")
     assert "## 分析合成" not in md
-    assert "分析合成：** 未注入（仅引擎结论）" in md
+    assert "研究分析：** 尚未提供（仅数据与规则状态）" in md
+    assert "分析完成" not in md
 
 
 def test_insight_emit_json_and_compact_write_no_sidecars(_invest, tmp_path):

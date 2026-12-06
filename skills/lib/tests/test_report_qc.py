@@ -948,7 +948,7 @@ class TestQcLatestSkipsReviewMemo:
 # delivery-qc.md §2 第 0 层「机器准出（必跑）」就是 `report_qc.py <报告> --fail-on error`
 # 这条不带 --profile 的命令，因此 **CLI 默认值就是合规门禁本身**。
 # 历史默认 precommit 是对齐旧 check_report.sh 的阻断项，会跳过全部 law6-* 与
-# known-violation*（实测 73 条规则中 35 条被跳过，含 14 条 error 级）；v0.3.0 把
+# known-violation*（实测 77 条规则中 35 条被跳过，含 14 条 error 级）；v0.3.0 把
 # 模型撰写的 analysis 正文放进报告首屏后，这条命令便再也拦不住 LAW 6 违规。
 
 class TestCliDefaultProfileCoversLaw6:

@@ -14,7 +14,7 @@ the repository — the point is wiring, not new capability:
 ``analysis_chains``
     事实之间的同向/不同向关系、可能机制与替代解释（上限 2 条）。
 ``synthesis``
-    外部分析合成层（``analysis.json``，由 Claude 撰写）。**非确定性输入**，与
+    外部分析合成层（``analysis.json``，由运行环境所选模型撰写）。**非确定性输入**，与
     ``discoveries`` 同属「调用方注入」：本模块不读文件、不重算、不推断，只做
     结构包装与校验。它不参与 findings / core_tension / analysis_chains /
     discoveries / completion 的任何推导。
@@ -208,6 +208,22 @@ def extract_facts(collection: dict[str, Any]) -> tuple[list[dict[str, Any]], dic
     facts: list[dict[str, Any]] = []
     sources: dict[str, dict[str, Any]] = {}
     gaps: list[dict[str, Any]] = []
+    # R13：复用既有 industry profile 的质量覆盖（银行 ocf_to_np/ocf_negative=skip）。
+    # 只影响派生解释与缺口，不删原始 OCF/净利润 fact（可审计）。
+    from .research_context import industry_quality_applicability
+
+    applicability = industry_quality_applicability(collection)
+    if applicability["cash_quality_skip"]:
+        focus = "、".join(applicability["focus"]) or "行业关键经营/资产质量指标"
+        gaps.append({
+            "id": "gap.industrial-cash-quality",
+            "dimension": "行业质量适用性",
+            "reason": (f"行业「{applicability['industry'] or '未标注'}」质量覆盖 "
+                       "ocf_to_np/ocf_negative=skip；不生成 OCF/净利润覆盖比、"
+                       "现金转化/营运资本解释与观察任务。原始 CFO/NP 保留审计；"
+                       f"应按行业指标复核：{focus}"),
+            "attempted_sources": [],
+        })
 
     def add_source(dimension: str, dim: dict[str, Any] | None) -> str:
         sid = _source_id(dimension, dim)
@@ -279,20 +295,35 @@ def extract_facts(collection: dict[str, Any]) -> tuple[list[dict[str, Any]], dic
 
     financials = dims.get("financials")
     fin_rows = (financials or {}).get("data")
+    # R1：洞察报告也只用截止前选定修订的最新期。
+    from .financial_periods import select_financial_rows
+
+    _sel = select_financial_rows(collection)
+    if _sel.get("rows"):
+        fin_rows = [row for _idx, row in _sel["rows"]]
     if isinstance(fin_rows, list) and fin_rows:
         sid = add_source("financials", financials)
         rows = _dedupe_financial_rows(fin_rows)
         latest = rows[-1]
         as_of = _as_of(latest, fetched_at)
+        # W1-2：归母字段优先；只有合并 net_profit 时如实标「未区分」。
+        np_attr = _number(latest.get("n_income_attr_p"))
+        np_total = _number(latest.get("net_profit"))
+        np_value = np_attr if np_attr is not None else np_total
+        np_field = "n_income_attr_p" if np_attr is not None else "net_profit"
+        np_basis = ("归母净利润（n_income_attr_p）" if np_attr is not None
+                    else ("净利润（net_profit，未区分归母/合并）" if np_total is not None else "净利润"))
         for key, fid, unit, basis in (
             ("revenue", "financials.revenue.latest", "CNY", "营业收入"),
-            ("net_profit", "financials.net_profit.latest", "CNY", "归母净利润"),
             ("n_cashflow_act", "financials.ocf.latest", "CNY", "经营现金流"),
             ("roe", "financials.roe.latest", "percent", "ROE"),
         ):
             value = _number(latest.get(key))
             if value is not None:
                 facts.append(_fact(fid, value, as_of=as_of, unit=unit, basis=basis, source_id=sid))
+        if np_value is not None:
+            facts.append(_fact("financials.net_profit.latest", np_value, as_of=as_of,
+                               unit="CNY", basis=np_basis, source_id=sid))
         # B4（2026-09-15 修正）：原先取 rows[-2] 作「相邻已披露期」，在报告期混合的
         # 序列上会拿半年报 ÷ 一季报（H1 本身含 Q1），300750 实测得出 +114.4% 这种
         # 无意义的数（正确同口径同比 +54.80%）。改为**按报告期对齐取上年同期**，
@@ -306,12 +337,18 @@ def extract_facts(collection: dict[str, Any]) -> tuple[list[dict[str, Any]], dic
                                unit="percent", basis="营业收入同比（同报告期口径）", source_id=sid,
                                formula="(latest revenue/same period prior year revenue-1)*100"))
         ocf = _number(latest.get("n_cashflow_act", latest.get("ocf")))
-        net_profit = _number(latest.get("net_profit"))
+        net_profit = np_value
         # C1-b：亏损期比值无解释力（负值会扭曲「低于 0.6」描述），不出该 fact
-        if ocf is not None and net_profit is not None and net_profit > 0:
+        if (ocf is not None and net_profit is not None and net_profit > 0
+                and not applicability["cash_quality_skip"]):
             facts.append(_fact("financials.ocf_to_np.latest", round(ocf / net_profit, 3), as_of=as_of,
-                               unit="ratio", basis="经营现金流/归母净利润", source_id=sid,
-                               formula="n_cashflow_act/net_profit"))
+                               unit="ratio",
+                               basis=f"经营现金流（合并现金流量表）/{np_basis}；"
+                                     "OCF 为合并口径、NP 为"
+                                     + ("归母代理" if np_attr is not None else "未区分口径")
+                                     + "，比值仅作覆盖关系",
+                               source_id=sid,
+                               formula=f"n_cashflow_act/{np_field}"))
 
     kline = dims.get("kline")
     rows = (kline or {}).get("data")
@@ -386,7 +423,8 @@ def _finding(fid: str, claim: str, *, fact_ids: list[str], counter_fact_ids: lis
             "status": status, "profile_relevance": relevance, "verification": verification or {}}
 
 
-def build_findings(facts: list[dict[str, Any]], profile: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def build_findings(facts: list[dict[str, Any]], profile: dict[str, Any] | None,
+                   *, cash_quality_skip: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build only descriptive conclusions for which the manifest has evidence."""
     findings: list[dict[str, Any]] = []
     pe = _find(facts, "valuation.pe_ttm.latest"); pct = _find(facts, "valuation.pe_ttm.percentile")
@@ -409,14 +447,21 @@ def build_findings(facts: list[dict[str, Any]], profile: dict[str, Any] | None) 
     ocf_ratio = _find(facts, "financials.ocf_to_np.latest")
     if revenue_change:
         direction = "增长" if revenue_change["value"] > 0 else "下降"
-        counter = [ocf_ratio["id"]] if ocf_ratio else []
-        findings.append(_finding("financial-revenue-change", f"营业收入同比为 {revenue_change['value']:+.1f}%（同报告期口径），呈现{direction}；口径已按报告期对齐，仍应以财报原文核对。",
-                                 fact_ids=[revenue_change["id"]], counter_fact_ids=counter,
-                                 status="mixed" if ocf_ratio else "supported", relevance="primary",
-                                 verification={"event": "下一次定期报告", "test": "比较同口径收入、净利润和现金流变化"}))
-    if ocf_ratio:
+        counter = [ocf_ratio["id"]] if (ocf_ratio and not cash_quality_skip) else []
+        findings.append(_finding(
+            "financial-revenue-change",
+            f"营业收入同比为 {revenue_change['value']:+.1f}%（同报告期口径），呈现{direction}；"
+            "口径已按报告期对齐，仍应以财报原文核对。",
+            fact_ids=[revenue_change["id"]], counter_fact_ids=counter,
+            status="mixed" if counter else "supported", relevance="primary",
+            verification={
+                "event": "下一次定期报告",
+                "test": ("比较同口径收入与利润变化" if cash_quality_skip
+                         else "比较同口径收入、净利润和现金流变化"),
+            }))
+    if ocf_ratio and not cash_quality_skip:
         descriptor = "低于" if ocf_ratio["value"] < 0.6 else "不低于"
-        findings.append(_finding("cash-conversion", f"最新披露期经营现金流/归母净利润为 {ocf_ratio['value']:.3f}，{descriptor} 0.6；该比值只能提示现金转化需要复核，不能单独判断经营质量。",
+        findings.append(_finding("cash-conversion", f"最新披露期经营现金流/归母净利润为 {ocf_ratio['value']:.3f}，{descriptor} 0.6；该比值只能提示现金转化需要复核，不能单独判断经营质量（分母口径：{ocf_ratio.get('basis') or '归母净利润'}）。",
                                  fact_ids=[ocf_ratio["id"]], unknown_ids=["gap.balance_sheet"], relevance="primary",
                                  verification={"event": "下一次定期报告", "test": "核对经营现金流、应收和存货的同口径变化"}))
     ma20 = _find(facts, "technical.price_vs_ma20.latest")
@@ -465,7 +510,8 @@ def build_findings(facts: list[dict[str, Any]], profile: dict[str, Any] | None) 
         findings.sort(key=lambda item: (item["profile_relevance"] != "primary", item["id"]))
     findings = findings[:5]
     tension: dict[str, Any]
-    if revenue_change and revenue_change["value"] > 0 and ocf_ratio and ocf_ratio["value"] < 0.6:
+    if (revenue_change and revenue_change["value"] > 0 and ocf_ratio
+            and not cash_quality_skip and ocf_ratio["value"] < 0.6):
         tension = {"claim": "收入变化与现金转化没有形成同向的充分证据，现金流及营运资本是最需要补证的矛盾。",
                    "fact_ids": [revenue_change["id"], ocf_ratio["id"]], "status": "mixed"}
     else:
@@ -662,7 +708,7 @@ def _chain_cash_conversion(fx: dict[str, dict[str, Any]]) -> dict[str, Any] | No
         "alternatives": [
             "期末集中收款或票据结算使单期比值跨期波动，单点读数不代表常态。",
             "非经常性损益与少数股东权益使分母口径与现金流不完全匹配。",
-            "本项目未采集应收账款、存货与合同负债，无法区分营运资本占用与其他原因。",
+            "本条引擎检查尚未将应收、存货与合同负债按同期间、同范围桥接；仅凭覆盖比，无法区分营运资本占用与其他原因。",
         ],
         "association_status": "mechanism_unconfirmed" if weak else "consistent",
         "verification": {
@@ -949,12 +995,16 @@ def build_report_model(collection: dict[str, Any], symbol: str, profile: dict[st
     ``key_diff`` / ``diff_reason`` / ``analysis`` 由调用方（CLI）注入——本函数
     **不做任何 I/O**，见 ``load_snapshot_diff`` 的说明。
 
-    ``analysis``：Claude 撰写的分析合成段。它是**并列分区**，不参与 findings /
+    ``analysis``：运行环境所选模型撰写的分析合成段。它是**并列分区**，不参与 findings /
     core_tension / analysis_chains / discoveries / completion 的任何推导——
     引擎的确定性结论不因注入了散文而改变。
     """
     facts, sources, gaps = extract_facts(collection)
-    findings, tension = build_findings(facts, profile)
+    from .research_context import industry_quality_applicability
+
+    applicability = industry_quality_applicability(collection)
+    findings, tension = build_findings(
+        facts, profile, cash_quality_skip=applicability["cash_quality_skip"])
     analysis_chains = build_analysis_chains(facts)
     tension = _derive_tension(analysis_chains, tension)
     # 审查意见 #2：完成度不能只看结论条数。一份报告若连核心矛盾都形不成，

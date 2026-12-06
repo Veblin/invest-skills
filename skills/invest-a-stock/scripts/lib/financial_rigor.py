@@ -152,6 +152,12 @@ def verify_valuation(collection: dict) -> list[RigorReport]:
     quote = _quote_snapshot(dims.get("quote", {}).get("data"))
     val_data = dims.get("valuation", {}).get("data")
     fin_data = dims.get("financials", {}).get("data")
+    # R1：验算只取研究截止前选定修订，不把未来公告期当最新期。
+    from .financial_periods import select_financial_rows
+
+    _sel = select_financial_rows(collection)
+    if _sel.get("rows"):
+        fin_data = [row for _idx, row in _sel["rows"]]
 
     reports: list[RigorReport] = []
     price = coalesce_field(quote, "price", "close")

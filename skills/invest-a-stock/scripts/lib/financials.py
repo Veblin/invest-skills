@@ -321,9 +321,25 @@ def resolve_rf(erp_data: dict | None) -> dict:
 
 
 def gross_margin_annual_series(fin_rows: list[dict]) -> list[tuple[str, float]]:
-    """Latest gross margin per calendar year, sorted ascending."""
-    by_year: dict[str, float] = {}
+    """Annual-report gross margin series, one value per fiscal year, ascending.
+
+    R23（2026-10-30 实际产物）：只有 ``end_date`` 为 12-31 的**年报行**入列。
+    旧实现按日历年份取「最后遇到的一行」，会把 2026-09-30 的累计值当成 2026
+    年度值（实际输出的 26.27%→22.72% 是 2025 年报 vs 2026 三季报混期）。
+    季报/半年报/三季报不得冒充年度读数，也不做 ×4/3 年化。
+    同报告期修订按 ``dedupe_by_end_date`` 的 C1-a 规则取 ann_date 最新者；
+    ``0`` 是合法毛利率值（``coalesce_field`` 保留 0，不用 truthy 判空）。
+    年报不足两年时返回实际可得项，由调用方明确报「不足 2 年」。
+    """
+    annual_rows: list[dict] = []
     for r in fin_rows:
+        if not isinstance(r, dict):
+            continue
+        ed = normalize_end_date(str(r.get("end_date") or ""))
+        if len(ed) == 8 and ed.isdigit() and ed[4:] == "1231":
+            annual_rows.append(r)
+    by_year: dict[str, float] = {}
+    for r in dedupe_by_end_date(annual_rows):
         y = normalize_end_date(str(r.get("end_date", "")))[:4]
         gm = coalesce_field(r, *GROSS_MARGIN_FIELDS)
         if y and gm is not None:
@@ -334,7 +350,11 @@ def gross_margin_annual_series(fin_rows: list[dict]) -> list[tuple[str, float]]:
 def gross_margin_trend_from_rows(
     fin_rows: list[dict], *, threshold: float = 0.5,
 ) -> str | None:
-    """Year-over-year gross margin direction (up / down / flat)."""
+    """Annual-report year-over-year gross margin direction (up / down / flat).
+
+    Only annual reports participate (see :func:`gross_margin_annual_series`);
+    fewer than two annual reports -> None (caller reports insufficient data).
+    """
     annual = gross_margin_annual_series(fin_rows)
     if len(annual) < 2:
         return None

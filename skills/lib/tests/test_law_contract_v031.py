@@ -174,6 +174,11 @@ def test_law_refs_stay_non_empty():
 
 
 def test_yaml_still_ships_and_loads():
-    """改文本不得破坏包内动态加载链（`test_build_skillhub_packages.py:435` 同源）。"""
+    """改文本不得破坏包内动态加载链（`test_build_skillhub_packages.py:435` 同源）。
+
+    v0.3.3 W1-6：新增四条词形规则（wording-stale-entry-range /
+    wording-action-opportunity / wording-placeholder-residue /
+    wording-unverified-in-derivation），73 → 77；规则登记与 architecture 同步。
+    """
     assert _RULES_YAML.is_file()
-    assert len(_rule_ids(_yaml())) == 73, "rule 数量变化——本次只应改 law_ref 文本"
+    assert len(_rule_ids(_yaml())) == 77, "rule 数量变化——须同步规则登记与 architecture"

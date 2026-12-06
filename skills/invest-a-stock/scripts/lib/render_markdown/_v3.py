@@ -21,6 +21,7 @@ from ..shared_dates import (  # noqa: E402
     yyyymmdd_to_iso as _to_iso_date,
 )
 from ..financials import dedupe_by_end_date, find_yoy_row, resolve_rf  # noqa: E402
+from ..financial_periods import select_financial_rows  # noqa: E402
 
 
 logger = logging.getLogger(__name__)
@@ -276,6 +277,9 @@ def _executive_core_contradictions(
     # 最旧一期（曾致核心矛盾行显示 2022Q3 的 ROE）。先按 end_date 升序。
     fin = dims.get("financials", {}).get("data")
     fin_rows = [r for r in fin if isinstance(r, dict)] if isinstance(fin, list) else []
+    _sel = select_financial_rows(collection) if isinstance(collection, dict) else {}
+    if _sel.get("rows"):
+        fin_rows = [r for _idx, r in _sel["rows"]]
     if fin_rows:
         latest = sort_kline_asc(fin_rows)[-1]
         roe = latest.get("roe")
@@ -371,6 +375,9 @@ def _section_executive_summary(collection, symbol, dims, val_cache=None):
     # render_risk 等消费者一致，先委托 sort_kline_asc 按 end_date 升序。
     fin = dims.get("financials", {}).get("data")
     fin_rows = [r for r in fin if isinstance(r, dict)] if isinstance(fin, list) else []
+    _sel = select_financial_rows(collection) if isinstance(collection, dict) else {}
+    if _sel.get("rows"):
+        fin_rows = [r for _idx, r in _sel["rows"]]
     if fin_rows:
         latest = sort_kline_asc(fin_rows)[-1]
         rot = latest.get('roe', '?')
@@ -602,8 +609,12 @@ def _section_snapshot(
 
     fin = _get_dim_data(dims, "financials")
     if fin and isinstance(fin, list):
-        fin = sort_kline_asc(fin)
-        latest = fin[-1]
+        # R1：与 analysis/agent_facts 共用同一截止与修订选择实现。
+        _selected = select_financial_rows(collection) if isinstance(collection, dict) else {}
+        if _selected.get("rows"):
+            fin = [r for _idx, r in _selected["rows"]]
+        fin = sort_kline_asc([r for r in fin if isinstance(r, dict)])
+        latest = fin[-1] if fin else {}
         lines.append(
             f"- **最近财报:** {latest.get('end_date', '?')} "
             f"ROE={latest.get('roe', '-')}%, 净利润={_fmt_v2(latest.get('net_profit'))}"
@@ -1851,8 +1862,10 @@ def _section_events_timeline(
 
     hide_count = max(0, len(sorted_events) - 15)
     if hide_count > 0:
+        # R16（2026-10-30 实际产物）：截断行必须与 4 列表头同列数——
+        # 旧实现多写一个 "..." 格，渲染器静默多列、QC 报 table-row-misaligned。
         row_cells.append(
-            ["...", "...", f"（另有 {hide_count} 条事件未展示）", "...", "..."])
+            ["...", "...", f"（另有 {hide_count} 条事件未展示）", "..."])
     for cells in row_cells:
         lines.append("| " + " | ".join(cells) + " |")
 
@@ -2246,8 +2259,14 @@ def _conclude_cash_flow_quality(
     rev_growth: float | None, ocf: float | None,
     *,
     np_v: float | None = None,
+    prior_ratio: float | None = None,
+    caliber: str = "净利润",
 ) -> str:
-    """现金流质量结论：一句话判断。"""
+    """现金流覆盖结论：水平与趋势分开表述。
+
+    W1-2：覆盖比下降不得写「改善」；当期覆盖>1 与同比下降可同时成立。
+    单比值不排除纸面利润/营运资本解释，质量结论保持在「覆盖关系」范围。
+    """
     if np_v is not None and np_v <= 0:
         if ocf is not None and ocf > 0:
             return (
@@ -2255,20 +2274,25 @@ def _conclude_cash_flow_quality(
                 "需结合亏损原因判断现金流质量"
             )
         if ocf is not None:
-            return "利润为负，经营现金流/净利润覆盖比不适用"
+            return f"利润为负，经营现金流/{caliber}覆盖比不适用"
         return "利润为负，现金流质量数据不足"
     if cf_ratio is not None:
         if cf_ratio < 0:
-            return "经营现金流/净利润覆盖比为负，比值不适用（利润与现金流方向不一致）"
+            return f"经营现金流/{caliber}覆盖比为负，比值不适用（利润与现金流方向不一致）"
         base = ""
         if cf_ratio >= OCF_COVERAGE_EXCELLENT:
-            base = "经营现金流对净利润覆盖充分（≥1.0；覆盖关系指标，不单独构成利润质量或持续性结论）"
+            base = f"经营现金流对{caliber}覆盖充分（≥1.0；覆盖关系指标，不单独构成利润质量或持续性结论）"
         elif cf_ratio >= OCF_COVERAGE_GOOD:
-            base = "经营现金流对净利润基本覆盖（0.8-1.0；覆盖关系指标，不单独构成利润质量结论）"
+            base = f"经营现金流对{caliber}基本覆盖（0.8-1.0；覆盖关系指标，不单独构成利润质量结论）"
         elif cf_ratio >= OCF_COVERAGE_WEAK:
-            base = "经营现金流对净利润覆盖偏低（0.5-0.8），需结合现金流量表构成复核"
+            base = f"经营现金流对{caliber}覆盖偏低（0.5-0.8），需结合现金流量表构成复核"
         else:
-            base = "经营现金流对净利润覆盖不足（<0.5），需结合现金流量表构成复核"
+            base = f"经营现金流对{caliber}覆盖不足（<0.5），需结合现金流量表构成复核"
+        if prior_ratio is not None:
+            if cf_ratio < prior_ratio - 0.01:
+                base += f"；覆盖比同比下降（{prior_ratio:.2f}→{cf_ratio:.2f}），趋势与水平不可混写"
+            elif cf_ratio > prior_ratio + 0.01:
+                base += f"；覆盖比同比上升（{prior_ratio:.2f}→{cf_ratio:.2f}）"
         if ar_growth is not None and rev_growth is not None:
             if ar_growth > rev_growth * 1.5:
                 return base + "；应收增速远超营收，回款质量存疑"
@@ -2891,8 +2915,14 @@ class _FundamentalsContext:
         fin = _get_dim_data(dims, "financials")
         self.fin_list: list[dict] = []
         if fin and isinstance(fin, list):
+            # R1：与 analysis/agent_facts 共用同一截止与修订选择实现。
+            _selected = select_financial_rows(collection) if isinstance(collection, dict) else {}
+            if _selected.get("rows"):
+                _disclosed = [r for _idx, r in _selected["rows"]]
+            else:
+                _disclosed = [r for r in fin if isinstance(r, dict)]
             # C1-a：同报告期修订行先去重（ann_date 最大者），再升序。
-            self.fin_list = dedupe_by_end_date(sort_kline_asc(fin))
+            self.fin_list = dedupe_by_end_date(sort_kline_asc(_disclosed))
         self.latest_fin: dict = self.fin_list[-1] if self.fin_list else {}
         # F0-2: 同比基期取同报告期上年行；无基期 → 同比不可比（禁止跨期混比）。
         self.prev_fin: dict = _prior_year_row(self.fin_list, self.latest_fin) or {}
@@ -2900,14 +2930,40 @@ class _FundamentalsContext:
 
         self.roe_val = _get_safe(self.fin_list, "roe")
         self.gm_val = _coalesce_fin_field(self.fin_list, "grossprofit_margin", "gross_margin")
-        self.np_v = _safe_num(self.latest_fin.get("net_profit"))
+        # W1-2：利润分母优先归母并显式记口径；OCF 与利润**同取最新报告期行**。
+        # 旧实现 `_coalesce_fin_field(fin_list, ...)` 会在最新行缺 OCF 时回退到
+        # 更早一期，造成跨期比值；此处只用 latest_fin / prev_fin。
+        self.np_attr = _safe_num(self.latest_fin.get("n_income_attr_p"))
+        self.np_total = _safe_num(self.latest_fin.get("net_profit"))
+        self.np_v = self.np_attr if self.np_attr is not None else self.np_total
+        self.np_caliber = (
+            "归母净利润" if self.np_attr is not None
+            else ("净利润（未区分归母/合并）" if self.np_total is not None else "净利润")
+        )
         self.profit_dedt = _safe_num(self.latest_fin.get("profit_dedt"))
         self.debt_ratio = _coalesce_fin_field(self.fin_list, "debt_ratio", "debt_to_assets")
         self.em_val = _coalesce_fin_field(self.fin_list, "equity_multiplier", "em")
-        self.ocf_val = _coalesce_fin_field(self.fin_list, "ocf", "n_cashflow_act")
+        self.ocf_val = _fin_field_num(self.latest_fin, "ocf", "n_cashflow_act")
+        self.ocf_prior = _fin_field_num(self.prev_fin, "ocf", "n_cashflow_act")
+        self.np_prior = (
+            _safe_num(self.prev_fin.get("n_income_attr_p"))
+            if self.np_attr is not None
+            else _safe_num(self.prev_fin.get("net_profit"))
+        )
         self.cf_ratio_val: float | None = None
         if self.ocf_val is not None and self.np_v is not None and self.np_v > 0:
             self.cf_ratio_val = self.ocf_val / self.np_v
+        self.cf_ratio_prior: float | None = None
+        if self.ocf_prior is not None and self.np_prior is not None and self.np_prior > 0:
+            self.cf_ratio_prior = self.ocf_prior / self.np_prior
+        self.cf_trend: str = ""
+        if self.cf_ratio_val is not None and self.cf_ratio_prior is not None:
+            if self.cf_ratio_val < self.cf_ratio_prior - 0.01:
+                self.cf_trend = "下降"
+            elif self.cf_ratio_val > self.cf_ratio_prior + 0.01:
+                self.cf_trend = "上升"
+            else:
+                self.cf_trend = "基本持平"
         self.rev_cur = _safe_num(self.latest_fin.get("revenue"))
         self.rev_prev = _safe_num(self.prev_fin.get("revenue"))
         self.rev_yoy: float | None = None
@@ -3055,15 +3111,21 @@ def _core_judgment_summary(ctx: _FundamentalsContext) -> list[str]:
 
     # 判断2: 现金流质量
     lines.append("#### 现金流质量")
-    lines.append(f"[结论] {_conclude_cash_flow_quality(ctx.cf_ratio_val, ctx.ar_growth, ctx.rev_yoy, ctx.ocf_val, np_v=ctx.np_v)}{_CARD_SRC_RULE}")
+    lines.append(
+        f"[结论] {_conclude_cash_flow_quality(ctx.cf_ratio_val, ctx.ar_growth, ctx.rev_yoy, ctx.ocf_val, np_v=ctx.np_v, prior_ratio=ctx.cf_ratio_prior, caliber=ctx.np_caliber)}{_CARD_SRC_RULE}")
     lines.append("")
     lines.append("[事实]")
     if ctx.ocf_val is not None:
         lines.append(f"- 经营现金流 = {_fmt_v2(ctx.ocf_val)}{_CARD_SRC_FIN}")
     if ctx.np_v is not None:
-        lines.append(f"- 净利润 = {_fmt_v2(ctx.np_v)}{_CARD_SRC_FIN}")
+        lines.append(f"- {ctx.np_caliber} = {_fmt_v2(ctx.np_v)}{_CARD_SRC_FIN}")
     if ctx.cf_ratio_val is not None:
-        lines.append(f"- 经营现金流/净利润 = {ctx.cf_ratio_val:.2f}[来源: Python calc: ocf / np_v]")
+        lines.append(f"- 经营现金流/{ctx.np_caliber} = {ctx.cf_ratio_val:.2f}[来源: Python calc: ocf / np_v]")
+    if ctx.cf_ratio_prior is not None and ctx.ocf_prior is not None and ctx.np_prior is not None:
+        lines.append(
+            f"- 上年同期经营现金流/{ctx.np_caliber} = {ctx.cf_ratio_prior:.2f}"
+            f"（OCF {_fmt_v2(ctx.ocf_prior)} / {ctx.np_caliber} {_fmt_v2(ctx.np_prior)}；"
+            f"趋势：{ctx.cf_trend or '—'}；同报告期口径）{_CARD_SRC_FIN}")
     if ctx.ar_growth is not None and ctx.rev_yoy is not None:
         lines.append(f"- 应收增速 vs 营收增速：{ctx.ar_growth:+.2f}% vs {ctx.rev_yoy:+.2f}%[来源: Python calc: (ar_cur - ar_prev) / ar_prev 与 (rev_cur - rev_prev) / rev_prev]")
     lines.append("")
@@ -3107,6 +3169,8 @@ def _core_judgment_summary(ctx: _FundamentalsContext) -> list[str]:
     if ctx.ar_cur is not None and ctx.inv_cur is not None and ctx.rev_cur is not None and ctx.rev_cur > 0:
         wc_ratio = (ctx.ar_cur + ctx.inv_cur) / ctx.rev_cur * 100
         lines.append(f"- (应收+存货)/营收 = {wc_ratio:.1f}%[来源: Python calc: (ar_cur + inv_cur) / rev_cur]")
+    # R16：联合比例不可算时，缺哪条腿由 C-③ 的逐字段缺口声明承载
+    # （此处不另出无来源首屏行——结论段扫描要求每条断言有 ≥C 证据绑定）。
     lines.append("")
     lines.append("[分析]")
     al_analysis = []
@@ -3559,20 +3623,25 @@ def _section_4b_business_quality(
         # C1-b：覆盖关系措辞（原「健康/偏弱/严重背离」含质量定性）
         quality = "覆盖充分" if ctx.cf_ratio_val >= OCF_COVERAGE_GOOD else (
             "覆盖偏低" if ctx.cf_ratio_val >= OCF_COVERAGE_WEAK else "覆盖不足")
-        lines.append(f"经营现金流/净利润覆盖比：**{ctx.cf_ratio_val:.2f}**（{quality}）。")
+        lines.append(f"经营现金流/{ctx.np_caliber}覆盖比：**{ctx.cf_ratio_val:.2f}**（{quality}；覆盖关系，非质量结论）。")
+        if ctx.cf_ratio_prior is not None:
+            lines.append(
+                f"上年同期同口径覆盖比：**{ctx.cf_ratio_prior:.2f}**；趋势："
+                f"**{ctx.cf_trend or '—'}**（水平与趋势分列，不能互相替代）。")
         if ctx.cf_ratio_val < OCF_COVERAGE_GOOD:
             lines.append(f"⚠️ 现金流覆盖比 < {OCF_COVERAGE_GOOD}，建议扩展分析：收入确认质量、应收/存货变动（见 C-③ 交叉验证）。")
     elif ctx.ocf_val is None:
         lines.append("数据不足：[经营现金流字段不可得]")
     elif ctx.np_v is None or ctx.np_v <= 0:
-        lines.append("数据不足：[净利润非正，无法计算覆盖比]")
+        lines.append(f"数据不足：[{ctx.np_caliber}非正，无法计算覆盖比]")
     lines.append("")
     lines.append(_law10_hint(
         "经营现金流对净利润的覆盖比是覆盖关系指标——利润与现金流持续背离，"
         "可能意味着应收膨胀、存货积压或收入确认激进（案例尚缺）。",
         (
-            f"本次经营现金流/净利润覆盖比 = {ctx.cf_ratio_val:.2f}，单期读数不构成利润质量结论，"
-            "应对比连续 4 期同口径趋势。"
+            f"本次经营现金流/{ctx.np_caliber}覆盖比 = {ctx.cf_ratio_val:.2f}，单期读数不构成利润质量结论；"
+            + (f"同报告期上年同期为 {ctx.cf_ratio_prior:.2f}（趋势{ctx.cf_trend}）。"
+               if ctx.cf_ratio_prior is not None else "上年同期同口径数据不可得，趋势未验证。")
             if ctx.cf_ratio_val is not None else
             "本次现金流覆盖比不可得，不宜用净利润同比单独推断覆盖关系。"
         ),
@@ -3611,10 +3680,25 @@ def _section_4_header_mda(
     lines: list[str] = []
     cards = _get_analysis_cards(collection)
     mda_card = cards.get("mda_narrative")
+    # R1/W1-2：封存卡片是采集时刻的派生值；旧快照可能把研究截止后才公告的
+    # 报告期当作最新期，或缺上年同期/口径字段。仅在**已有卡片**时用同一
+    # collection 的派生视图重算（不改封存体），新字段与披露截止同时生效；
+    # 无卡片时保持零输出（不得凭空新增一个宿主）。
+    if mda_card and isinstance(mda_card, dict):
+        try:
+            from ..analysis_templates import _build_mda_card, _card_to_dict
+
+            fresh_card = _card_to_dict(_build_mda_card(collection))
+            if fresh_card:
+                mda_card = fresh_card
+        except Exception:  # 重算失败时保留封存卡片，不阻断渲染
+            pass
     if mda_card and isinstance(mda_card, dict):
         # generated_at 由 analysis_templates 以 UTC 生成，渲染侧转北京时间
         gen_at = fmt_fetched_at(mda_card.get("generated_at", ""))[:10] if mda_card.get("generated_at") else ""
-        lines.append("> **MD&A 快速扫描** (自动计算) | 生成时间: " + gen_at)
+        # W1-3：本块是财务指标自动计算，不是管理层论述扫描。标题必须与实际
+        # 读取内容一致——「MD&A 扫描」只在读取管理层正文时使用。
+        lines.append("> **财务指标卡（自动计算，非管理层论述）** | 生成时间: " + gen_at)
         rg = mda_card.get("revenue_growth_yoy")
         pg = mda_card.get("profit_growth_yoy")
         gm = mda_card.get("gross_margin")
@@ -3622,14 +3706,20 @@ def _section_4_header_mda(
         nm = mda_card.get("net_margin")
         nmc = mda_card.get("net_margin_change")
         ocf = mda_card.get("operating_cashflow")
+        ocf_prior = mda_card.get("operating_cashflow_prior")
         np = mda_card.get("net_profit")
+        np_prior = mda_card.get("net_profit_prior")
+        caliber = mda_card.get("net_profit_caliber") or "净利润"
+        coverage = mda_card.get("cashflow_coverage")
+        coverage_prior = mda_card.get("cashflow_coverage_prior")
+        cf_trend = mda_card.get("cashflow_trend_hint") or ""
         cq = mda_card.get("cashflow_quality_hint", "")
         # C1-b：封存快照中的卡片值是旧质量词（良好/一般/需关注），渲染层做
         # 术语映射——快照内容不改（完整性契约），显示与新覆盖口径一致；
         # 新采集快照产出新词，映射恒等。
         cq = {"良好": "覆盖充分", "一般": "基本覆盖", "需关注": "覆盖偏低"}.get(cq, cq)
         ratio_str = ""
-        if ocf is not None and np is not None and abs(np) > 1e-9:
+        if ocf is not None and np is not None and np > 0:
             ratio_str = f"{ocf/np:.2f}"
         roe = mda_card.get("roe")
         dr = mda_card.get("debt_ratio")
@@ -3640,7 +3730,11 @@ def _section_4_header_mda(
         lines.append(f"> - 营收增速: {rg_s} | 净利润增速: {pg_s}")
         lines.append(f"> - 毛利率: {_fmt_pct(gm)} ({_fmt_pp(gmc)}) | 净利率: {_fmt_pct(nm)} ({_fmt_pp(nmc)})")
         if ratio_str:
-            lines.append(f"> - 经营现金流/净利润覆盖: {ratio_str} → {cq}（仅覆盖关系）")
+            lines.append(f"> - 经营现金流/{caliber}覆盖: {ratio_str} → {cq}（仅覆盖关系）")
+        if coverage is not None and coverage_prior is not None:
+            lines.append(
+                f"> - 上年同期覆盖: {coverage_prior:.2f}（{caliber}）；趋势: "
+                f"{cf_trend or '—'}（同期同口径；水平与趋势分列）")
         if roe is not None:
             dr_label = f"{dr:.2f}%" if dr is not None else "—"
             lines.append(f"> - ROE: {roe:.2f}% | 负债率: {dr_label}")
@@ -3659,6 +3753,27 @@ def _section_4_header_mda(
             lines.append(f"> - 叙事解读: {ns}")
         lines.append("")
     return lines
+
+
+# --- _growth_field_gap ---
+def _growth_field_gap(
+    cur: float | None, prev: float | None, label: str, keys: str,
+) -> str | None:
+    """两期字段能否计算增速；不能时返回**逐字段**状态（R16，2026-10-30）。
+
+    - 两期都缺 → 字段缺失；仅一期缺 → 指明本期/上期缺失；
+    - 上期为 0 或非正 → 字段可得但增速不可算（0 是合法值，不能用 truthy 判缺）。
+    返回 None 表示可计算。调用方不得把本字段的缺口扩大成「所有字段都缺」。
+    """
+    if cur is None and prev is None:
+        return f"{label}字段缺失（{keys}）"
+    if cur is None:
+        return f"{label}本期字段缺失（{keys}）"
+    if prev is None:
+        return f"{label}上期字段缺失（{keys}）"
+    if prev <= 0:
+        return f"{label}上期为非正值，增速不可算"
+    return None
 
 
 # --- _section_4c_financial_quality ---
@@ -3810,7 +3925,9 @@ def _section_4c_financial_quality(
     # C-③ 经营现金流/净利润 + 应收/存货增速对比 + CV-2
     lines.append("#### C-③ 现金流覆盖 + 应收/存货交叉验证")
     if ctx.ocf_val is not None and ctx.np_v is not None and ctx.np_v > 0:
-        lines.append(f"- 经营现金流/净利润：**{ctx.cf_ratio_val:.2f}**")
+        lines.append(f"- 经营现金流/{ctx.np_caliber}：**{ctx.cf_ratio_val:.2f}**"
+                     + (f"；上年同期 {ctx.cf_ratio_prior:.2f}（{ctx.cf_trend}）"
+                        if ctx.cf_ratio_prior is not None else ""))
     else:
         lines.append("数据不足：[经营现金流或净利润字段不可得，无法计算覆盖比]")
     # 应收增速 vs 营收增速 (CV-2)
@@ -3819,7 +3936,14 @@ def _section_4c_financial_quality(
     inv_growth: float | None = None
     if rev_growth is None and ctx.rev_cur is not None and ctx.rev_prev is not None and ctx.rev_prev > 0:
         rev_growth = (ctx.rev_cur - ctx.rev_prev) / ctx.rev_prev * 100
-    if ctx.ar_cur is not None and ctx.ar_prev is not None and ctx.ar_prev > 0:
+    # R16（2026-10-30 实际产物）：逐字段判定缺口。旧实现把应收分支的 else
+    # 写成「应收/存货字段都缺」——封存存货存在时仍误报，且同一段下方又打印
+    # 存货增速，自相矛盾。此处只声明本字段实际缺哪一期；存货另行判定。
+    ar_gap = _growth_field_gap(
+        ctx.ar_cur, ctx.ar_prev, "应收账款", "accounts_receiv/ar")
+    inv_gap = _growth_field_gap(
+        ctx.inv_cur, ctx.inv_prev, "存货", "inventory/inventories")
+    if ar_gap is None:
         ar_growth = (ctx.ar_cur - ctx.ar_prev) / ctx.ar_prev * 100
         lines.append(f"- 应收账款增速：**{ar_growth:+.2f}%**")
         if ctx.rev_cur is not None and ctx.rev_prev is not None and ctx.rev_prev > 0:
@@ -3840,22 +3964,39 @@ def _section_4c_financial_quality(
             lines.append("")
             lines.append(_cv(cv2_status, "CV-2", "营收增长 vs 应收账款增长", cv2_detail, "中"))
     else:
-        lines.append("数据不足：[缺少资产负债表应收/存货字段；需 balancesheet 或 akshare 财务摘要]")
-    # 存货增速
-    if ctx.inv_cur is not None and ctx.inv_prev is not None and ctx.inv_prev > 0:
+        lines.append(
+            f"数据不足：[{ar_gap}；需 balancesheet 或 akshare 财务摘要，"
+            "应收增速不可算]")
+    # 存货增速（独立于应收状态；已得字段必须保留展示）
+    if inv_gap is None:
         inv_growth = (ctx.inv_cur - ctx.inv_prev) / ctx.inv_prev * 100
         lines.append(f"- 存货增速：**{inv_growth:+.2f}%**")
         if rev_growth is not None and inv_growth > rev_growth * 1.5:
             lines.append("⚠️ 存货增速超营收增速 1.5×，关注存货积压风险。")
             lines.append("**[扩展激活 · 报表风险]** 存货扩张异常：建议核对产品滞销、渠道压货或会计政策变更。")
+    else:
+        lines.append(f"- 存货增速：数据不足（{inv_gap}）")
+    # R16：联合比例不可算时逐腿披露——只缺一条腿不等于所有字段都缺。
+    if (ctx.ar_cur is None or ctx.inv_cur is None
+            or ctx.rev_cur is None or ctx.rev_cur <= 0):
+        lines.append(
+            "- 应收+存货/营收联合比例不可算（"
+            + "、".join([
+                "应收" + ("可得" if ctx.ar_cur is not None else "缺"),
+                "存货" + ("可得" if ctx.inv_cur is not None else "缺"),
+                "营收" + ("可得" if (ctx.rev_cur is not None and ctx.rev_cur > 0) else "缺"),
+            ])
+            + "）")
     lines.append("")
+    _c3_gaps = [g for g in (ar_gap, inv_gap) if g]
     c3_pitfall = (
         f"本次应收增速 {ar_growth:+.2f}% vs 营收增速 {rev_growth:+.2f}%，"
         "若仅因应收上升就认定收入造假，可能忽略大客户账期正常延长——需结合账龄结构验证。"
         if ar_growth is not None and rev_growth is not None else
         (
-            f"本次现金流/净利润 = {ctx.cf_ratio_val:.2f}，若忽视应收/存货字段缺失，"
-            "可能漏掉利润质量交叉验证。"
+            f"本次现金流/{ctx.np_caliber} = {ctx.cf_ratio_val:.2f}；"
+            + ("；".join(_c3_gaps) if _c3_gaps else "应收增速与营收增速无法比较")
+            + "，若忽视该字段缺口，可能漏掉利润质量交叉验证。"
             if ctx.cf_ratio_val is not None else
             "本次缺少应收/存货与现金流数据，不宜单独用净利润同比判断收入质量。"
         )
@@ -3879,7 +4020,13 @@ def _section_4c_financial_quality(
         ctx.ocf_val is not None and ctx.np_v is not None and ctx.np_v > 0
         and _c3_ar is not None and _c3_inv is not None
     )
-    _c3_s = f"OCF/净利={ctx.cf_ratio_val:.2f}，含应收+存货" if _c3_ok else "数据不足"
+    # R16：状态摘要逐字段披露（不再用笼统「数据不足」抹掉已得字段）。
+    _c3_s = "，".join([
+        (f"OCF/净利={ctx.cf_ratio_val:.2f}" if ctx.cf_ratio_val is not None
+         else "OCF/净利不可算"),
+        "应收" + ("有" if _c3_ar is not None else "缺"),
+        "存货" + ("有" if _c3_inv is not None else "缺"),
+    ])
     status_rows.append(("C-③", "现金流覆盖+应收/存货", _c3_ok, _c3_s))
 
     # C-④ 扣非/净利润

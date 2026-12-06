@@ -219,19 +219,26 @@ class TestIncomeDriverEvidenceUnification:
         assert driver_a in lines[0], f"两处口径不一致：{driver_a} vs {lines[0]!r}"
 
     def test_report_block_discloses_missing_dividend_evidence(self):
-        """collection 无分红/再融资维度 → 证据缺口必须显式（差异不得静默）。
+        """collection 无分红/再融资维度 → 结构化字段缺口必须显式（差异不得静默）。
 
         2026-09-16：内部键名（dividend/refi）不再直接出口给读者——映射为中文
         语义并说明缺了它影响哪个判断。披露不减，只改可读性。
+        R23（2026-10-30 实际产物）：原固定文案「未读取定期报告原文」与作者已读
+        分红/H 股配售的分析底稿矛盾；改为「结构化字段未覆盖完整记录」，不宣称
+        所有 5 年记录已核，也不无条件声称未读原文。
         """
         from lib.render_markdown._base import _render_income_driver
 
         lines = _render_income_driver(_collection(_ANNUAL_ROWS))
         joined = "\n".join(lines)
-        assert "证据缺口" in joined
+        assert "引擎结构化字段未覆盖完整记录" in joined
+        assert "本轮原文读取与补证范围见分析底稿" in joined
         assert "分红记录" in joined and "再融资" in joined
         # 内部键名不得泄漏到读者可见文本
         assert "dividend" not in joined and "refi" not in joined
+        # 不得无条件宣称未读原文 / 所有 5 年记录已核
+        assert "未读取定期报告原文" not in joined
+        assert "所有 5 年" not in joined and "全部 5 年" not in joined
 
     def test_style_match_no_longer_swallows_extraction_errors(self):
         """`_driver_from_collection` 不得再静默吞错（R2/T9-2 消除静默降级）。"""

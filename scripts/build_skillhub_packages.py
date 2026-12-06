@@ -204,7 +204,10 @@ MANDATED_TOOLS: dict[str, dict[str, list[str]]] = {
         # event-calendar）里静默丢包，导致 stock 型快照的合法侧车被误判
         # completion-analysis-sidecar-invalid + exit 2。其静态依赖 md_subset
         # 经 _scan_node 的 AST 闭包自动带入，无需单列。
-        "deps": ["lint", "analysis_schema"],
+        # report_semantics：v0.3.3 W1 起 report_qc 经 `_invest_lib.report_semantics`
+        # 动态加载（六类语义缺陷检查）；它静态导入 financial_periods（截止/修订
+        # 唯一实现），两者都须显式入包，否则 ETF/独立包内动态加载失败。
+        "deps": ["lint", "analysis_schema", "report_semantics", "financial_periods"],
         # QC may inspect ETF research from any skill package. These validators are
         # loaded by filename (including the HTML checker inside etf_research), so
         # their canonical source must be registered before following their imports.

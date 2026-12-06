@@ -82,7 +82,13 @@ class TestFundamentalsP0:
         assert "| EPS |" in text
         assert "12题回答状态" in text
 
-    def test_ocf_status_uses_walkback(self):
+    def test_ocf_status_does_not_walk_back_across_periods(self):
+        """W1-2：最新期缺 OCF 时不得回退到更早一期拼跨期比值。
+
+        旧实现 `_coalesce_fin_field(fin_list, ...)` 会在最新行缺 OCF 时取更早
+        一期的 OCF，与最新期利润组成不存在于任何报告期的覆盖比。修复后最新
+        行缺 OCF → 该块标数据不足；同报告期口径由各自行提供。
+        """
         from lib.render import _section_fundamentals_layered
 
         c = _collection_phase3()
@@ -94,7 +100,8 @@ class TestFundamentalsP0:
                 rows[-1]["n_cashflow_act"] = None
         dims = {d["dimension"]: d for d in c["dimensions"]}
         text = _section_fundamentals_layered(dims, c, "600176")
-        assert "OCF/净利=" in text
+        assert "OCF/净利=" not in text
+        assert "数据不足" in text or "现金流覆盖比不可得" in text
 
 
 class TestCoreTension:

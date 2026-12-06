@@ -11,6 +11,7 @@ from lib.participant_scan import flow_direction_relation, resolve_moneyflow
 from lib.schema import ProbabilityStructure
 from lib.valuation import ZONE_HIGH_THRESHOLD, ZONE_LOW_THRESHOLD
 
+from .financial_periods import select_financial_rows
 from .shared_dates import normalize_end_date as _norm_ed
 
 from .render_utils import (
@@ -229,8 +230,11 @@ def _section_bull_bear(
     target = industry_peers.get("target") or {}
     fin = _get_dim_data(dims, "financials")
     latest_fin: dict = {}
-    if fin and isinstance(fin, list):
-        latest_fin = sort_kline_asc(fin)[-1]
+    _sel = select_financial_rows(collection) if isinstance(collection, dict) else {}
+    fin_visible = ([r for _idx, r in _sel["rows"]] if _sel.get("rows")
+                   else (fin if isinstance(fin, list) else []))
+    if fin_visible:
+        latest_fin = sort_kline_asc(fin_visible)[-1]
 
     # ── gather raw data for chains ──────────────────────────────────
     nb_v = _safe_num(nb.get("net_sum_10d"))
@@ -242,12 +246,12 @@ def _section_bull_bear(
     # F0-8 修复：非年报期用最近年报 ROE 参与多空链判断——银行 Q1 单季累计
     # ROE 2.96% 触发"ROE 偏低"空头链是期口径伪信号（2025 全年 12.02%）。
     roe_judge = roe
-    if fin and isinstance(fin, list):
+    if fin_visible:
         # 日期先 normalize：akshare 源 end_date 为 "2025-12-31" dash 格式，
         # 直接 endswith("1231") 恒 False → 年报行永远找不到（银行 Q1 累计
         # ROE 2.96% 误触发空头链的问题在 akshare 源下原样存在）
         _annual_rows = [
-            r for r in sort_kline_asc(fin)
+            r for r in sort_kline_asc(fin_visible)
             if _norm_ed(str(r.get("end_date") or "")).endswith("1231")
         ]
         if _annual_rows:
@@ -263,7 +267,9 @@ def _section_bull_bear(
     if _ocf_raw is None:
         _ocf_raw = latest_fin.get("n_cashflow_act")
     ocf = _safe_num(_ocf_raw)
-    np_v = _safe_num(latest_fin.get("net_profit"))
+    np_v = _safe_num(latest_fin.get("n_income_attr_p"))
+    if np_v is None:
+        np_v = _safe_num(latest_fin.get("net_profit"))
     # 当前市值（亿元）— valuation 维度 total_mv（Tushare daily_basic 已归一为亿元，
     # 与腾讯快照同口径）。隐含市值一律用「市值 × PE 比值」的市值比例法，避免
     # 累计 YTD 净利 × TTM PE 的口径错配（0331/0630/0930 报告期会低估 2-4 倍）。

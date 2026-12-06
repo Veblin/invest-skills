@@ -297,6 +297,24 @@ def _as_of_date(series: list[tuple[str, float]], freq: str) -> str:
     return last
 
 
+# W2：已请求的序列不再丢弃——封存到同代宏观输入，供 agent_facts/研究上下文
+# 计算变化；不新增请求/源。日频保留末 90 点、月频末 36 点（约 3 年），
+# 避免把 10000 天主权债全序列写进 collection。
+_SERIES_KEEP_DAILY = 90
+_SERIES_KEEP_MONTHLY = 36
+
+
+def _series_payload(series: list[tuple[str, float]], keep: int) -> list[list]:
+    """序列 → JSON 友好的 ``[[date, value], ...]``（不改原缓存对象，D7）。"""
+    out: list[list] = []
+    for d, v in (series or [])[-keep:]:
+        fv = _safe_num(v)
+        if fv is None:
+            continue
+        out.append([str(d), fv])
+    return out
+
+
 def _lag_note(as_of: str, freq: str) -> str:
     """月频/周频数据的截至日期 + 滞后标注（E5: 月频海外数据强制 staleness）。
 
@@ -715,7 +733,7 @@ def collect_macro_context(symbol: str = "") -> dict[str, Any]:
     # VIX (CBOE Volatility Index via FRED)
     try:
         config = env.get_config()
-        latest, _ = _fetch_fred_series("VIXCLS", config, lookback_days=30)
+        latest, vix_series = _fetch_fred_series("VIXCLS", config, lookback_days=30)
         if latest is not None:
             if latest < 15:
                 vix_signal = "低波"
@@ -729,6 +747,9 @@ def collect_macro_context(symbol: str = "") -> dict[str, Any]:
                 "value": round(latest, 2),
                 "signal": vix_signal,
                 "source": "FRED.VIXCLS",
+                "as_of": vix_series[-1][0] if vix_series else "",
+                "series": _series_payload(vix_series, _SERIES_KEEP_DAILY),
+                "series_frequency": "daily",
             }
         if context["vix"] is None:
             failures.append("VIX")
@@ -773,6 +794,8 @@ def collect_macro_context(symbol: str = "") -> dict[str, Any]:
                         "source": f"FRED.{spec['series_id']}",
                         "as_of": as_of,
                         "lag_note": "FRED 日频，发布滞后约 1 个交易日（美东 11am）",
+                        "series": _series_payload(series, _SERIES_KEEP_DAILY),
+                        "series_frequency": "daily",
                     }
                 if context[key] is None:
                     failures.append(spec["label"])
@@ -794,6 +817,8 @@ def collect_macro_context(symbol: str = "") -> dict[str, Any]:
                         "as_of": as_of,
                         "lag_note": _lag_note(as_of, "monthly"),
                         "frequency": "monthly",
+                        "series": _series_payload(series, _SERIES_KEEP_MONTHLY),
+                        "series_frequency": "monthly",
                     }
                 if context[key] is None:
                     failures.append(spec["label"])

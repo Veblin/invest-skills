@@ -69,6 +69,7 @@ from evidence_tags import (  # noqa: E402
     EVIDENCE_LABEL_PATTERN,
     FOUR_DIM_SEQUENCE_PATTERN as _FOUR_DIM_SEQUENCE,
     FOUR_DIM_TAG_LINE_RE as _FOUR_DIM_TAG_RE,
+    FOUR_DIM_TAG_PATTERN as _FOUR_DIM_TAG_PATTERN,
     RENDER_STRENGTH_TOKEN_PATTERN as _RENDER_STRENGTH_TOKEN,
     SOURCE_DIM_PATTERN as _SOURCE_DIM,
     TIMING_DIM_PATTERN as _TIMING_DIM,
@@ -1190,6 +1191,70 @@ def _body_lines(md: str) -> list[str]:
     return lines
 
 
+# R16（2026-10-30 实际产物）：可读性主结论段按真实标题层级选取。
+# 旧实现从正则命中处直接切到下一个**任意级**标题：`### 核心判断摘要` 的正则
+# 命中只覆盖「核心判断」，剩余「摘要」被当成正文，且紧随的 `#### 盈利结构`
+# 立即截断——主要结论被读成「摘要」四字。现改用 `_segment_after_heading`
+# （跳过整行标题、按同级/更高级标题取段），容器下的 `####` 子卡片不再被切断。
+_READABILITY_CONTAINER_HEAD_RE = re.compile(
+    r"^#{2,3}\s*重要发现（5 分钟阅读区）\s*$")
+# 渲染器结构标签（不是结论正文）：`**[事实]**` / `[分析]` / 证据等级/强度行。
+_READABILITY_LABEL_ONLY_RE = re.compile(
+    r"^\s*(?:\*\*\[(?:事实|分析)\]\*\*|\[(?:事实|分析)\]\s*|"
+    r"\*\*证据(?:等级|强度)[:：].*|\[证据强度[:：].*)\s*$")
+
+
+def _readability_segment_has_body(lines: list[str]) -> bool:
+    """段内是否有实质正文（排除空行/标题/代码围栏/渲染标签/容器指针引用）。
+
+    表行仍算正文——与旧实现一致：部分报告的主结论以判断表承载，不能因
+    表格形态把整段当空容器跳过。
+    """
+    for raw in lines:
+        s = raw.strip()
+        if not s or re.match(r"^(?:#{2,}|```|---)", s):
+            continue
+        if s.startswith(">"):
+            # 仅容器指针引用不算正文；其他引用仍按正文（引用包装不能吞断言）。
+            if _QUOTE_CONTAINER_RE.match(s):
+                continue
+            return True
+        if _READABILITY_LABEL_ONLY_RE.match(s):
+            continue
+        return True
+    return False
+
+
+def _readability_summary_segment(md: str) -> tuple[str | None, bool]:
+    """返回 ``(主结论段文本, 是否存在结论标题)``。
+
+    - 逐标题取「同级或更高级」段（`_segment_after_heading`）：不把标题残片
+      当正文，也不在后代 `####` 处截断；
+    - `重要发现（5 分钟阅读区）` 是渲染器容器：段内只有指向后续判断段的
+      引用指针，此时下沉到紧跟其后的标题段（md 侧 overview 判断句）；
+    - 首个有实质正文的段即主结论段；全部无正文时回退首段，保留「正文确实
+      缺要素」的检测，不因标题形态变化而静默放行。
+    """
+    fallback: str | None = None
+    found = False
+    for m in _CONCLUSION_HEAD_RE.finditer(md):
+        found = True
+        lines, _ = _segment_after_heading(md, m)
+        cand = "\n".join(lines)
+        if fallback is None:
+            fallback = cand
+        if _readability_segment_has_body(lines):
+            return cand, True
+        # 容器段：正文是紧跟其后的判断段（不是容器标题本身）。
+        if _READABILITY_CONTAINER_HEAD_RE.match(m.group(0).strip()):
+            nxt = _HEADING_ANY_RE.search(md, m.end())
+            if nxt is not None:
+                nxt_lines, _ = _segment_after_heading(md, nxt)
+                if _readability_segment_has_body(nxt_lines):
+                    return "\n".join(nxt_lines), True
+    return fallback, found
+
+
 def readability_metrics(md: str) -> dict:
     """可读性指标组（全 Python 引擎计算）。"""
     body = "\n".join(_body_lines(md))
@@ -1208,28 +1273,16 @@ def readability_metrics(md: str) -> dict:
 
     # 结论摘要要素：在「主要/核心结论」段内查找；无结论段标题 → 不判缺
     # （全量审查：旧实现无标题也报缺要素——对前置引擎输出假阳性）
-    # C1-c 配套：标题族扩展后首个命中可能是 `重要发现（5 分钟阅读区）` 这类
-    # **容器段**（段内只有引用行指针）——取其后的首个**有实质内容**的段，
-    # 否则退回首段；全部无内容才按未知处理。
-    summary_elements = {k: False for k in _SUMMARY_ELEMS}
-    seg_pick: str | None = None
-    m_any = None
-    for m in _CONCLUSION_HEAD_RE.finditer(md):
-        m_any = m
-        tail = md[m.end():]
-        next_head = re.search(r"^#{2,4}\s", tail, re.M)
-        cand = tail if not next_head else tail[: next_head.start()]
-        if seg_pick is None:
-            seg_pick = cand
-        if any(ln.strip() and not ln.strip().startswith(">")
-               for ln in cand.splitlines()):
-            seg_pick = cand
-            break
-    if m_any is None:
+    # C1-c / R16：标题族命中可能是 `重要发现（5 分钟阅读区）` 这类**容器段**
+    # 或 `### 核心判断摘要` 这类带 `####` 子卡片的容器——按真实标题层级取段
+    # （见 `_readability_summary_segment`），不要把标题残片当正文。
+    seg_pick, has_conclusion_head = _readability_summary_segment(md)
+    if not has_conclusion_head:
         summary_elements = {k: None for k in _SUMMARY_ELEMS}  # 无结论段 → 未知
     else:
-        for k, pat in _SUMMARY_ELEMS.items():
-            summary_elements[k] = bool(pat.search(seg_pick or ""))
+        summary_elements = {
+            k: bool(pat.search(seg_pick or "")) for k, pat in _SUMMARY_ELEMS.items()
+        }
 
     return {
         "total_chars": total_chars,
@@ -1628,7 +1681,29 @@ def conclusion_evidence_findings(
 # 结论段补充结构豁免（封闭语法，R14）：模板卡片的裸标记行 `[事实]`/`[分析]`
 # 是渲染器结构（内容在后续行；标签后跟正文的行仍按断言扫描）。
 _BARE_MARKER_RE = re.compile(r"^\[(?:事实|分析)\]$")
-_CONCLUSION_EXTRA_EXEMPT = (_BARE_MARKER_RE,)
+# R19（2026-10-30 实际产物）：render_insight.py 的固定包装与段尾元数据。
+# 只按**整行逐字**豁免生产者固定形态，不做「包含 details / 以模块：开头」的
+# 宽判据：
+#   - 事实折叠包装：`<details><summary>事实与核对</summary>`、`</details>`
+#     （整行恰为常量；`<details>断言</details>`、`<details>断言`、`断言</details>`
+#     均不匹配，仍按断言行扫描）；
+#   - 段尾元数据：`模块：<ASCII 模块标识>` + 可选
+#     `；证据等级：<A-D/L1-L4>` + 可选合法四维 `[证据强度: …]`（与
+#     render_insight._synthesis_meta 的三种固定输出一一对应）。模块标识不含
+#     空白/中文/标点，等级与四维标签复用 evidence_tags 封闭语法；任意额外
+#     文字、非法等级/标签、`模块：<实质语句>` 均不匹配，fail-closed。
+_SYNTHESIS_WRAPPER_RE = re.compile(
+    r"^(?:<details><summary>事实与核对</summary>|</details>)$")
+_SYNTHESIS_META_RE = re.compile(
+    r"^(?:>\s*)?模块：(?P<module>[A-Za-z][A-Za-z0-9_.-]{0,63})"
+    r"(?:；证据等级：(?:[A-Da-d]{1,2}|[Ll][1-4])"
+    r"(?: " + _FOUR_DIM_TAG_PATTERN + r")?)?$"
+)
+_CONCLUSION_EXTRA_EXEMPT = (
+    _BARE_MARKER_RE,
+    _SYNTHESIS_WRAPPER_RE,
+    _SYNTHESIS_META_RE,
+)
 
 
 # ── R13/R14（2026-10-05）：事件时间线段断言扫描 ──────────────────────────
@@ -1675,8 +1750,17 @@ _EVENT_TYPE_LABELS = frozenset({
 _EVENT_DIMENSION_LABELS = frozenset({"估值", "收入", "治理", "现金流"})
 # event_type_label 未命中 taxonomy 时直出原始类型键（生产封存数据为英文键）
 _EVENT_RAW_TYPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
-# 渲染器截断行（>15 条事件）：| ... | ... | （另有 N 条事件未展示） | ... | ... |
+# 渲染器截断行（>15 条事件）：| ... | ... | （另有 N 条事件未展示） | ... |
+# R16（2026-10-30）：生产者为与 4 列表头对齐已改为 4 格；旧产物（5 格，多一个
+# 尾部 "..."）仍按同一结构放行——不追溯改旧数据，也不放松其它行结构检查。
 _EVENT_HIDDEN_ROW_RE = re.compile(r"^（另有 \d+ 条事件未展示）$")
+
+
+def _is_event_hidden_row(cells: list[str]) -> bool:
+    """事件表截断行（4 格现行 / 5 格旧产物）：第 3 格为截断说明，其余为 "..."。"""
+    if len(cells) not in (4, 5) or not _EVENT_HIDDEN_ROW_RE.match(cells[2].strip()):
+        return False
+    return all(c.strip() == "..." for i, c in enumerate(cells) if i != 2)
 
 
 def _event_timeline_row_ok(row: str) -> bool:
@@ -1684,15 +1768,15 @@ def _event_timeline_row_ok(row: str) -> bool:
 
     生产者 `render_markdown._v3._section_events_timeline` 的行形态：
     `| {date} | {event_type_label(type)} | {title} | {dimension_hint|impact_dimension} |`
-    （超 15 条另有 `| ... | ... | （另有 N 条事件未展示） | ... | ... |`）。
+    （超 15 条另有 `| ... | ... | （另有 N 条事件未展示） | ... |`；旧产物
+    多一个尾部 "..." 格，按同一截断行放行）。
     核验：日期格 = YYYY-MM-DD；类型格 ∈ taxonomy 中文标签或原始英文键（未映射
     回落）；维度格 ∈ taxonomy 维度词表或空/占位；标题格非空。标题为封存原文，
     机器不判其文字语义（如实记录的残留边界）——但复制本表头、把「确定影响」
     断言写进类型/维度格的构造不再构成数据行（Codex round-7 `event_copied_header`）。
     """
     cells = _table_cells(row)
-    if (len(cells) == 5 and cells[0] == cells[1] == cells[3] == cells[4] == "..."
-            and _EVENT_HIDDEN_ROW_RE.match(cells[2])):
+    if _is_event_hidden_row(cells):
         return True
     if len(cells) != 4:
         return False
@@ -1785,8 +1869,7 @@ def _registered_event_block_integrity_ok(
         if first == "日期":
             continue  # 逐字表头行不参与指纹与计数
         data_cells.append(cells)
-        if (len(cells) == 5 and first == "..."
-                and _EVENT_HIDDEN_ROW_RE.match(cells[2].strip())):
+        if _is_event_hidden_row(cells):
             hidden_rows += 1
         elif _PURE_DATE_CELL_RE.match(first):
             date_rows += 1
@@ -1981,6 +2064,46 @@ def _check_law6a_scenarios(text: str) -> LayerResult:
     if any(d["severity"] == "error" for d in findings):
         layer.status = "fail"
     elif findings:
+        layer.status = "warn"
+    return layer
+
+
+def _check_semantics(report_path: Path, text: str) -> LayerResult:
+    """W1/v0.3.3：终稿语义一致性层。
+
+    加载同代分析侧车（full: ``.analysis.json``；insight:
+    ``.insight.analysis.json``）作为事实源，以 ``collection=None`` 调
+    ``lib.report_semantics.analyze``：文本/表格/facts 自洽与适用语义检查。
+    数据依赖关系（同报告期、完整分部表、封存字段）**未被独立证明**时由该
+    模块如实输出 info/warning，不冒充通过。缺少侧车不阻断文本自洽检查。
+    Insight 只做同一套语义检查，不要求 full 九模块/分部表完整度。
+    """
+    layer = LayerResult(layer="semantics", status="pass")
+    try:
+        semantics = _load_stock_module("report_semantics")
+    except Exception as exc:  # pragma: no cover - 分发包缺模块时 fail-closed
+        layer.status = "warn"
+        layer.details.append({
+            "id": "semantics-unavailable", "severity": "info",
+            "message": f"report_semantics 模块不可用，语义一致性未执行: {exc}",
+        })
+        return layer
+
+    sections: list[dict] = []
+    sidecar = _same_generation_analysis_path(report_path)
+    if sidecar.is_file():
+        try:
+            raw = json.loads(sidecar.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                sections = [s for s in raw if isinstance(s, dict)]
+        except (OSError, json.JSONDecodeError):
+            sections = []
+    findings = semantics.analyze(sections, None, text=text)
+    layer.details = findings
+    layer.findings_count = len(findings)
+    if any(f.get("severity") == "error" for f in findings):
+        layer.status = "fail"
+    elif any(f.get("severity") == "warning" for f in findings):
         layer.status = "warn"
     return layer
 
@@ -3735,6 +3858,11 @@ def qc_file(
     if report_type == "stock":
         layers.append(_check_stock_completion(path, text))
         layers.append(_check_insight_contract(path, text))
+        # W1/v0.3.3：六类语义缺陷的终稿检查（同代 analysis 侧车为事实源）。
+        # Insight 虽走独立 Finding/结构合同，但其同代 analysis 是**自由分析
+        # 正文**，最终 MD 仍须过同一文本/分析语义检查（情景/历史现金流/未核
+        # 预期/动作等）；不套 full 九模块完整度或固定章节要求。
+        layers.append(_check_semantics(path, text))
     if report_type != "pulse":
         # T6-2/T6-3（v0.3.0 R1）：F2 派生表述来源 / F4 §N 引用存在性——通用文本规则。
         # unknown 类型同样挂载（R1 审查 F13：event-calendar 等附属技能

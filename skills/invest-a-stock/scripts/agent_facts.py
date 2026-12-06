@@ -27,6 +27,12 @@ SOP-DEEP 的四个 agent prompt（``references/agent-prompts.md``）原先各自
     uv run python skills/invest-a-stock/scripts/agent_facts.py <collection.json> --for financial --json
 
 role ∈ {business, financial, industry, risk}（对应 Agent A/B/C/D）。
+
+v0.3.3 W2：财务行先按 collection 研究截止（``fetched_at`` 等）过滤未来
+``end_date``/``ann_date``（R1），同一报告期只取截止前最新版本；随后追加
+``lib.research_context`` 的可比历史（年报/同报告期/单季差分/TTM）、宏观序列
+窗口、覆盖缺口与待验证问题。既有 facts 标签与 CLI 参数不变；``--json`` 额外
+输出 ``research_context``。
 """
 from __future__ import annotations
 
@@ -36,107 +42,29 @@ import math
 import statistics
 import sys
 
+from lib.research_context import (
+    build_research_context,
+    date_key,
+    dedupe_by_date,
+    diff,
+    industry_quality_applicability,
+    items_for_role,
+    normalized_period_key,
+    num,
+    pct,
+    percentile_rank,
+    prior_year_period,
+    profit_basis_for_rows,
+    profit_metric_field,
+    profit_value,
+    questions_for_role,
+    rows_asc,
+    select_financial_rows,
+    unwrap_collection,
+)
+
 # 聚合所需的最小期数（趋势类）。**写死为常量**，避免 prompt 与实际输出漂移。
 TREND_PERIODS = 8
-
-_DATE_KEYS = ("end_date", "trade_date", "date", "ann_date")
-
-
-# ---------------------------------------------------------------------------
-# 行序归一化（本模块存在的第一理由）
-# ---------------------------------------------------------------------------
-
-def date_key(row: dict) -> str:
-    """行的日期键 → 可比较字符串；无日期键 → ``""``（排最后）。"""
-    for k in _DATE_KEYS:
-        v = row.get(k)
-        if v:
-            return str(v)
-    return ""
-
-
-def normalized_period_key(row: dict) -> str:
-    """报告期归一化为 ``YYYYMMDD``；不完整/不可识别日期返回空串。"""
-    raw = date_key(row)
-    digits = "".join(ch for ch in raw if ch.isdigit())
-    if len(digits) != 8:
-        return ""
-    try:
-        import datetime as _dt
-        _dt.date(int(digits[:4]), int(digits[4:6]), int(digits[6:]))
-    except ValueError:
-        return ""
-    return digits
-
-
-def prior_year_period(row: dict) -> str | None:
-    """给定报告期的精确上年同期；日期无效时明确不可得。"""
-    period = normalized_period_key(row)
-    if not period:
-        return None
-    return f"{int(period[:4]) - 1:04d}{period[4:]}"
-
-
-def rows_asc(rows) -> list[dict]:
-    """**无条件按日期升序**返回行副本——不假设源的行序。
-
-    实测行序（2026-09-17，300750）：``financials``/``segments`` 降序，
-    ``valuation``/``kline``/``shareholders`` 升序，``events`` 降序。
-    **不排序就取 [-1] / [-5:] 是本类缺陷的唯一根因**（development-rules 的
-    序列方向假设错误一类，会复发）。
-    """
-    if not rows:
-        return []
-    out = [r for r in rows if isinstance(r, dict)]
-    out.sort(key=date_key)
-    return out
-
-
-def dedupe_by_date(rows: list[dict]) -> tuple[list[dict], int]:
-    """同日期多行（双源合并残留）→ 保留首行。返回 ``(行, 被丢弃数)``。"""
-    seen: dict[str, dict] = {}
-    for r in rows:
-        seen.setdefault(date_key(r), r)
-    return list(seen.values()), max(0, len(rows) - len(seen))
-
-
-def num(v):
-    """数值化；None/不可解析 → None（不用 ``or`` 兜底，D1：0 是合法值）。"""
-    if v is None or isinstance(v, bool):
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
-def pct(a, b):
-    """``(a/b − 1) × 100``；常规增长率要求可比基期 b > 0。"""
-    a, b = num(a), num(b)
-    if a is None or b is None or b <= 0:
-        return None
-    return (a / b - 1.0) * 100.0
-
-
-def diff(a, b):
-    """``a − b``（百分点差等）；任一缺失 → None。"""
-    a, b = num(a), num(b)
-    return None if a is None or b is None else a - b
-
-
-def percentile_rank(series, value):
-    """``value`` 在 ``series`` 中的分位（%）＝ 小于等于它的样本占比。
-
-    A05-3：计算收敛到共享核心 ``lib.stats.le_share_pct``；本函数的预处理
-    （num()：bool→None、NaN→None、非数值→None）保留在此（与 safe_float
-    口径不同，属显式保留的定义差异）。
-    """
-    from lib.stats import le_share_pct
-
-    xs = [x for x in (num(v) for v in series) if x is not None]
-    v = num(value)
-    return le_share_pct(xs, v)
 
 
 # ---------------------------------------------------------------------------
@@ -150,19 +78,39 @@ class Facts:
         self.items: list[dict] = []
 
     def add(self, label: str, value, *, formula: str | None = None,
-            field: str | None = None, unit: str = "") -> None:
-        """加一条事实。``formula`` 与 ``field`` 二选一（都缺 → 记 ValueError）。"""
-        if not formula and not field:
-            raise ValueError(f"fact 缺来源标签（formula/field 均空）: {label}")
+            field: str | None = None, unit: str = "",
+            display: str | None = None, note: str | None = None,
+            source_path: str | None = None,
+            source_paths: list[str] | None = None,
+            period: str | None = None, kind: str | None = None) -> None:
+        """加一条事实。``formula`` 与 ``field`` 二选一（都缺 → ValueError）。
+
+        ``display`` 只改人可读文本；``value`` 保持机器可读原值（列表/数字）。
+        额外审计字段（source_path/source_paths/period/kind）供 JSON 消费方与
+        后续 root 接线使用，不改变既有 text/source 契约。
+        """
+        if bool(formula) == bool(field):
+            raise ValueError(f"fact 必须且只能有 formula/field 之一: {label}")
         src = f"[来源: Python calc: {formula}]" if formula else f"[来源: {field}]"
-        shown = value if value is not None else "不可得"
+        shown = display if display is not None else (
+            value if value is not None else "不可得")
+        note_txt = f"（{note}）" if note else ""
+        # display 已自带单位时不再重复追加 unit（context items 均走 display）。
+        suffix = "" if display is not None else unit
         self.items.append({
             "id": f"F{len(self.items) + 1}",
             "label": label,
             "value": value,
             "unit": unit,
             "source": src,
-            "text": f"- **[{len(self.items) + 1}] {label}**：{shown}{unit} {src}",
+            "text": (f"- **[{len(self.items) + 1}] {label}**："
+                     f"{shown}{suffix}{note_txt} {src}"),
+            "display": display,
+            "note": note,
+            "source_path": source_path,
+            "source_paths": list(source_paths or []),
+            "period": period,
+            "kind": kind or ("derived" if formula else "direct"),
         })
 
     def unavailable(self, label: str, reason: str) -> None:
@@ -206,19 +154,26 @@ def build_business(coll: dict) -> Facts:
     else:
         f.unavailable("基本信息", "collection 无 basic_info 维度数据")
 
-    fin, _ = dedupe_by_date(rows_asc(_data(coll, "financials") or []))
+    sel = select_financial_rows(coll)
+    fin = [r for _, r in sel["rows"]]
     if not fin:
         f.unavailable("财务序列", "collection 无 financials 维度数据")
         return f
     latest = fin[-1]
+    basis = profit_basis_for_rows(fin)
     f.add("最新报告期", date_key(latest), field="financials.end_date（升序后末行）")
     for label, key in (("ROE(%)", "roe"), ("毛利率(%)", "grossprofit_margin"),
                        ("净利率(%)", "netprofit_margin"), ("资产负债率(%)", "debt_to_assets"),
                        ("权益乘数", "equity_multiplier"), ("资产周转率", "assets_turn"),
                        ("营收", "revenue"), ("净利润", "net_profit"),
                        ("经营现金流", "n_cashflow_act"), ("资本开支", "cap_ex")):
-        f.add(f"最新期 {label}", num(latest.get(key)),
-              field=f"financials.{key}（报告期 {date_key(latest)}）")
+        actual = profit_metric_field(key, basis)
+        value = profit_value(latest, basis) if key == "net_profit" else num(latest.get(key))
+        field = f"financials.{actual}（报告期 {date_key(latest)}"
+        if key == "net_profit":
+            field += f"；{basis['short']}"
+        field += "）"
+        f.add(f"最新期 {label}", value, field=field)
     f.add("可用期数", len(fin), formula=f"len(去重后的 financials 行) = {len(fin)}")
     return f
 
@@ -226,13 +181,18 @@ def build_business(coll: dict) -> Facts:
 def build_financial(coll: dict) -> Facts:
     """Agent B（财务与估值）：8 期趋势 + 估值全序列分位（分位**必须**全序列算）。"""
     f = Facts()
-    fin, dropped = dedupe_by_date(rows_asc(_data(coll, "financials") or []))
+    sel = select_financial_rows(coll)
+    fin = [r for _, r in sel["rows"]]
+    dropped = max(0, sel["raw_count"] - len(fin))
     if not fin:
         f.unavailable("财务序列", "collection 无 financials 维度数据")
     else:
+        basis = profit_basis_for_rows(fin)
+        applicability = industry_quality_applicability(coll)
         if dropped:
-            f.add("财务序列去重丢弃行数", dropped,
-                  formula=f"原始行数 - 去重后行数 = {dropped}（双源合并残留）")
+            f.add("财务序列未纳入行数（重复/截止）", dropped,
+                  formula=(f"原始行数 - 截止过滤后行数 = {dropped}"
+                           "（同报告期重复或未来披露排除）"))
         window = fin[-TREND_PERIODS:]
         f.add("财务序列期数（用于趋势）", len(window),
               formula=f"min({TREND_PERIODS}, 可用期数 {len(fin)}) = {len(window)}")
@@ -256,31 +216,44 @@ def build_financial(coll: dict) -> Facts:
             f.add("同报告期基准期", date_key(base), field="financials.end_date（上年同期）")
             for label, key in (("营收", "revenue"), ("净利润", "net_profit"),
                                ("毛利率(%)", "grossprofit_margin"), ("ROE(%)", "roe")):
-                latest_value, base_value = num(fin[-1].get(key)), num(base.get(key))
+                actual = profit_metric_field(key, basis)
+                latest_value, base_value = num(fin[-1].get(actual)), num(base.get(actual))
+                basis_txt = f"；{basis['short']}" if key == "net_profit" else ""
                 if base_value is not None and base_value <= 0:
                     f.unavailable(f"{label} 同报告期同比(%)",
-                                  f"上年同期基期为 {base_value}（非正），不计算常规增长率")
+                                  f"上年同期基期为 {base_value}（非正），不计算常规增长率"
+                                  f"（{actual}{basis_txt}）")
                     if key in {"revenue", "net_profit"} and latest_value is not None:
                         f.add(f"{label} 同报告期金额变化(元)", diff(latest_value, base_value),
-                              formula=f"latest.{key}({date_key(fin[-1])}) − base.{key}({date_key(base)})")
+                              formula=(f"latest.{actual}({date_key(fin[-1])}) − "
+                                       f"base.{actual}({date_key(base)}){basis_txt}"))
                 else:
                     f.add(f"{label} 同报告期同比(%)", pct(latest_value, base_value),
-                          formula=f"(latest.{key} / base.{key} − 1) × 100")
+                          formula=(f"(latest.{actual} / base.{actual} − 1) × 100"
+                                   f"{basis_txt}"))
         else:
             expected = wanted_base_period or "不可识别"
             f.unavailable("同报告期同比", f"未找到最新报告期 {date_key(fin[-1])} 的精确上年同期 {expected}")
         for label, key in (("ROE(%)", "roe"), ("毛利率(%)", "grossprofit_margin"),
                            ("净利率(%)", "netprofit_margin"), ("OCF/净利润", None)):
             if key is None:
+                if applicability["cash_quality_skip"]:
+                    # 不生成工业现金转化比率；research_context 会追加
+                    # 「工业现金质量指标适用性」事实与行业指标复核提示。
+                    continue
+                profit_field = basis["field"]
                 series = [num(r.get("n_cashflow_act")) for r in window]
-                prof = [num(r.get("net_profit")) for r in window]
+                prof = [profit_value(r, basis) for r in window]
                 vals = [round(a / b, 3) if (a is not None and b not in (None, 0)) else None
                         for a, b in zip(series, prof)]
                 f.add(f"{label} 近 {len(window)} 期序列", vals,
-                      formula="n_cashflow_act / net_profit 逐期（末 8 期，升序）")
+                      formula=(f"n_cashflow_act / {profit_field} 逐期"
+                               f"（末 8 期，升序；{basis['short']}；"
+                               "合并 OCF 与利润范围可能不一致）"))
                 latest_ratio = vals[-1]
                 f.add(f"{label} 最新期", latest_ratio,
-                      formula=f"{series[-1]} / {prof[-1]}")
+                      formula=(f"{series[-1]} / {prof[-1]}（{profit_field}；"
+                               f"{basis['short']}）"))
             else:
                 vals = [num(r.get(key)) for r in window]
                 f.add(f"{label} 近 {len(window)} 期序列", vals,
@@ -443,6 +416,31 @@ _BUILDERS = {"business": build_business, "financial": build_financial,
              "industry": build_industry, "risk": build_risk}
 
 
+def _append_context(facts: Facts, context: dict, role: str) -> None:
+    """把 role 相关的研究上下文追加为编号事实（不改变既有 facts 标签）。"""
+    for it in items_for_role(context, role):
+        if it.get("kind") == "unavailable":
+            facts.unavailable(it["label"], str(it.get("reason") or "不可得"))
+            continue
+        facts.add(
+            it["label"], it.get("value"),
+            formula=it.get("formula"), field=it.get("field"),
+            unit=str(it.get("unit") or ""), display=it.get("display"),
+            note=it.get("note"), source_path=it.get("source_path"),
+            source_paths=it.get("source_paths"), period=it.get("period"),
+            kind=it.get("kind"),
+        )
+
+
+def build_role(role: str, collection: dict) -> tuple[Facts, dict]:
+    """role facts + 研究上下文（main 与测试共用；旧 ``_BUILDERS`` 不变）。"""
+    coll = unwrap_collection(collection)
+    facts = _BUILDERS[role](coll)
+    context = build_research_context(coll)
+    _append_context(facts, context, role)
+    return facts, context
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="SOP-DEEP 四视角 Python facts 提取器")
     ap.add_argument("collection_json", help="collect --save-raw 产出的 JSON 路径")
@@ -460,12 +458,32 @@ def main(argv=None) -> int:
         print(f"❌ 读取 collection 失败: {exc}", file=sys.stderr)
         return 2
 
-    facts = _BUILDERS[args.role](coll)
+    try:
+        facts, context = build_role(args.role, coll)
+    except ValueError as exc:
+        print(f"❌ 生成 facts 失败: {exc}", file=sys.stderr)
+        return 2
+    questions = questions_for_role(context, args.role)
     if args.json:
-        print(json.dumps({"role": args.role, "facts": facts.items}, ensure_ascii=False, indent=1))
+        print(json.dumps({
+            "role": args.role, "facts": facts.items,
+            "research_context": {
+                "version": context.get("version"),
+                "as_of": context.get("as_of"),
+                "cutoff": (context.get("coverage") or {}).get("cutoff"),
+                "coverage": context.get("coverage"),
+                "gaps": context.get("gaps"),
+                "questions": questions,
+            },
+        }, ensure_ascii=False, indent=1))
     else:
         print(f"# Python facts — role={args.role}（**所有数字必须引用本表 id，禁止自行计算**）\n")
         print(facts.render())
+        if questions:
+            print("\n## 待验证问题（数据模式提示，非结论；数字以上方编号事实为准）\n")
+            for q in questions:
+                print(f"- **{q['question']}**"
+                      f"（触发：{q['trigger']}；需补：{q['missing']}）")
     return 0
 
 

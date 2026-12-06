@@ -422,7 +422,12 @@ def _render_income_driver(collection: dict[str, Any]) -> list[str]:
             _MISSING_EVIDENCE_LABELS.get(str(key), str(key))
             for key in result["missing_evidence"]
         ]
-        lines.append("  - 🔍 证据缺口（需 WebSearch/公告补充）: " + "、".join(items))
+        # W1-3 / R23：这是**引擎结构化字段**未覆盖完整记录，不等于公司未披露，
+        # 也不等于本轮未读原文——分析底稿可能已就部分事实补证（如单次分红/
+        # 配售）。不得宣称所有 5 年记录已核，也不得用单次事实填满多年序列。
+        lines.append(
+            "  - 🔍 引擎结构化字段未覆盖完整记录；本轮原文读取与补证范围见分析底稿: "
+            + "、".join(items))
     return lines
 
 

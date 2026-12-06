@@ -1521,6 +1521,15 @@ def render_etf_html(payload: dict[str, Any], *, md_text: str | None = None,
         _section_refs(payload, events, playbook),
     ]
 
+    # R24（2026-10-30）：有 md 全文时，读者先读研究正文，再读 KPI/图表/仪表盘。
+    # 研究正文仍是既有 _section_research(...) 的同一块（含 payload 研究覆盖
+    # 卡与 md 原样嵌入），只调整既有块的阅读顺序；无 md 时保持原布局。
+    if md_text:
+        main_body = "\n".join([risk_banner, sections[6], hero_html,
+                               *sections[:6], sections[7], disclaimer])
+    else:
+        main_body = "\n".join([risk_banner, hero_html, *sections, disclaimer])
+
     chart_js = _load_chart_js()
     data_js = _build_data_js(payload)
 
@@ -1540,17 +1549,7 @@ def render_etf_html(payload: dict[str, Any], *, md_text: str | None = None,
 {topbar}
 {sidebar}
 <main class="main">
-{risk_banner}
-{hero_html}
-{sections[0]}
-{sections[1]}
-{sections[2]}
-{sections[3]}
-{sections[4]}
-{sections[5]}
-{sections[6]}
-{sections[7]}
-{disclaimer}
+{main_body}
 </main>
 </div>
 

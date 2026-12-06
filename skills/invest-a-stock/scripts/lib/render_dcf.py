@@ -8,6 +8,7 @@ from lib.technical import sort_kline_asc
 from lib.stats import calc_beta
 from lib.financial_rigor import _merge_share_fields, _parse_share_count
 
+from .financial_periods import cutoff_date
 from .render_utils import _compute_metric_cagr, _get_dim_data
 
 logger = logging.getLogger(__name__)
@@ -364,7 +365,8 @@ def _aggregate_scenario_dcf(
 
 
 # --- _consensus_growth_from_forecasts ---
-def _consensus_growth_from_forecasts(research_summary: dict | None) -> float | None:
+def _consensus_growth_from_forecasts(research_summary: dict | None,
+                                     *, cutoff: str | None = None) -> float | None:
     """从机构净利润预测（profit_forecasts，按 quarter 聚合的 avg_np_100m）
     尝试推导一致预期年化增速。
 
@@ -380,6 +382,10 @@ def _consensus_growth_from_forecasts(research_summary: dict | None) -> float | N
     for f in forecasts:
         val = f.get("avg_np_100m")
         if val is None:
+            continue
+        # R1：研究截止后才发布的研报预测不得进入本代可比/隐含增速。
+        as_of = str(f.get("as_of") or "").replace("-", "")
+        if cutoff and as_of and as_of > cutoff:
             continue
         digits = "".join(ch for ch in str(f.get("quarter", "")) if ch.isdigit())
         if len(digits) == 4:
@@ -708,7 +714,8 @@ def _section_dcf_valuation(
 
     research_dim = dims.get("research", {})
     research_summary = research_dim.get("research_summary") or {}
-    consensus_growth = _consensus_growth_from_forecasts(research_summary)
+    consensus_growth = _consensus_growth_from_forecasts(
+        research_summary, cutoff=cutoff_date(collection))
 
     triangle = triangle_check(dcf_growth, consensus_growth, hist_growth)
     lines.append("| 对照维度 | 数值 | 来源 |")

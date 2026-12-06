@@ -445,3 +445,72 @@ def test_revision_selection_ignores_invalid_announcement_dates():
     invalid_periods = [{"end_date": "20991399", "ann_date": "20260830"},
                        {"end_date": "20991399", "ann_date": "20260831"}]
     assert dedupe_by_end_date(invalid_periods) == invalid_periods
+
+
+class TestGrossMarginAnnualSeriesR23:
+    """R23：年度毛利率序列只许年报行，9M/半年/Q1 不得冒充年度。"""
+
+    @staticmethod
+    def _series(rows):
+        from lib.financials import gross_margin_annual_series
+        return gross_margin_annual_series(rows)
+
+    def test_interim_rows_do_not_become_annual_readings(self):
+        # 反例：FY25 30、9M26 20、9M25 19 —— 不得拼成 30→20 的年度下降
+        rows = [
+            {"end_date": "20251231", "grossprofit_margin": 30.0},
+            {"end_date": "20260930", "grossprofit_margin": 20.0},
+            {"end_date": "20250930", "grossprofit_margin": 19.0},
+        ]
+        assert self._series(rows) == [("2025", 30.0)]
+        from lib.financials import gross_margin_trend_from_rows
+        assert gross_margin_trend_from_rows(rows) is None
+
+        from lib.risk_scanner import scan_business_risks
+        sig = {s["id"]: s for s in scan_business_risks(rows, {})}
+        gm = sig["gross_margin_decline"]
+        assert gm["triggered"] is False
+        assert "年报不足 2 年" in gm["detail"]
+        assert "30.00%→20.00%" not in gm["detail"]
+
+    def test_true_annual_comparison_still_works(self):
+        # 全年 24/25 真正年报仍合法对比；混入的 9M 行不参与
+        rows = [
+            {"end_date": "20241231", "grossprofit_margin": 24.0},
+            {"end_date": "20251231", "grossprofit_margin": 30.0},
+            {"end_date": "20260930", "grossprofit_margin": 20.0},
+        ]
+        assert self._series(rows) == [("2024", 24.0), ("2025", 30.0)]
+        from lib.financials import gross_margin_trend_from_rows
+        assert gross_margin_trend_from_rows(rows) == "up"
+
+    def test_true_annual_decline_triggers_with_annual_wording(self):
+        rows = [
+            {"end_date": "2024-12-31", "grossprofit_margin": 30.0},
+            {"end_date": "2025-12-31", "grossprofit_margin": 24.0},
+            {"end_date": "2026-09-30", "grossprofit_margin": 20.0},
+        ]
+        from lib.risk_scanner import scan_business_risks
+        gm = {s["id"]: s for s in scan_business_risks(rows, {})}["gross_margin_decline"]
+        assert gm["triggered"] is True
+        assert "毛利率年报口径 2024→2025: 30.00%→24.00%" in gm["detail"]
+
+    def test_zero_gross_margin_is_legal_value(self):
+        rows = [
+            {"end_date": "20241231", "grossprofit_margin": 0.0},
+            {"end_date": "20251231", "grossprofit_margin": 5.0},
+        ]
+        assert self._series(rows) == [("2024", 0.0), ("2025", 5.0)]
+        from lib.financials import gross_margin_trend_from_rows
+        assert gross_margin_trend_from_rows(rows) == "up"
+
+    def test_annual_revision_uses_latest_ann_date(self):
+        rows = [
+            {"end_date": "20241231", "ann_date": "20250301",
+             "grossprofit_margin": 24.0},
+            {"end_date": "20251231", "ann_date": "20260201",
+             "grossprofit_margin": 30.0},
+            {"end_date": "20251231", "ann_date": "20260401",
+             "grossprofit_margin": 25.0},
+        ]
+        assert self._series(rows) == [("2024", 24.0), ("2025", 25.0)]

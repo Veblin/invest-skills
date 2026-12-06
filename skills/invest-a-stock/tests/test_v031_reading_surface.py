@@ -4,7 +4,8 @@
 判断句 → 校验警示），九模块 / 12 题 / DCF / Bull-Bear / 技术读数 / 引擎自检 /
 分析详情收进**单层** `<details>` 审计底稿。
 
-边界约定：`md.index("<details>")` —— 该行之前为主阅读面，之后为审计底稿。
+v0.3.3：overview原有事实可作为同级核对折叠，不新增内容；审计底稿边界按
+其固定summary定位。主阅读面剔除已关闭的事实核对块，折叠深度仍限一层。
 折叠对 lint 与 report_qc 透明（两者都按行首 `^## ` 工作），故本节断言不依赖
 任何渲染函数重写；篇幅口径由 `report_qc._body_lines` 跳过折叠跨度配套。
 
@@ -126,8 +127,26 @@ def _reader_analysis() -> list[dict]:
     ]
 
 
+def _basement_start(md: str) -> int:
+    match = re.search(r"<details>\s*<summary>审计底稿", md)
+    assert match, "既有审计底稿必须存在"
+    return match.start()
+
+
+def _details_depth(md: str) -> int:
+    depth = maximum = 0
+    for match in re.finditer(r"</?details>", md):
+        depth += -1 if match.group().startswith("</") else 1
+        assert depth >= 0, "关闭标签不得提前结束折叠"
+        maximum = max(maximum, depth)
+    assert depth == 0, "折叠标签必须闭合"
+    return maximum
+
+
 def _main_surface(md: str) -> str:
-    return md[: md.index("<details>")] if "<details>" in md else md
+    surface = md[:_basement_start(md)]
+    return re.sub(r"<details><summary>事实与核对</summary>.*?</details>",
+                  "", surface, flags=re.S)
 
 
 def _cjk(text: str) -> int:
@@ -158,7 +177,7 @@ def test_main_surface_excludes_basement_sections(reader_md: str):
 
 def test_basement_keeps_audit_sections(reader_md: str):
     """底稿能力不得因折叠而丢失（反向守卫）。"""
-    boundary = reader_md.index("<details>")
+    boundary = _basement_start(reader_md)
     for head in _BASEMENT_REQUIRED:
         assert head in reader_md, f"底稿节缺失：{head}"
         assert reader_md.index(head) > boundary, f"{head} 未收进折叠区"
@@ -173,9 +192,12 @@ def test_basement_is_single_disclosure_level(reader_md: str):
     评审 P2：12 题 / 风险与不确定性 / 引擎自动空头链原先各自折叠，套进底稿层
     后变成二级套娃——展开底稿仍看不到它们。
     """
-    assert reader_md.count("<details>") == 1, "折内出现二级折叠"
-    assert reader_md.count("</details>") == 1
-    assert "<summary>审计底稿" in reader_md
+    assert _details_depth(reader_md) == 1, "同级核对块可有多个，折内不得嵌套"
+    assert reader_md.count("<summary>审计底稿") == 1
+    # overview 的事实仍保留，默认关闭；不能为改善首屏删除证据。
+    for marker in ("标记OVW1", "标记OVW2", "标记OVW3", "标记OVW4"):
+        assert f"事实 {marker}" in reader_md
+        assert f"事实 {marker}" not in _main_surface(reader_md)
 
 
 def test_each_analysis_section_rendered_once(reader_md: str):
@@ -233,10 +255,11 @@ def test_analysis_cannot_close_basement_early():
     analysis[4]["analysis_md"] += "\n</details>\n边界探针"
     assert validate_sections(analysis) == []
     md = render_report_v3(_reader_collection(), _SYMBOL, mode="full", analysis=analysis)
-    assert md.count("<details>") == md.count("</details>") == 1
+    assert _details_depth(md) == 1
     assert "&lt;/details&gt;" in md
-    assert md.index("边界探针") < md.index("## D. ") < md.index("</details>")
-    assert md.index("## 📚 引用来源") > md.index("</details>")
+    basement = md[_basement_start(md):]
+    assert basement.index("边界探针") < basement.index("## D. ") < basement.index("</details>")
+    assert basement.index("## 📚 引用来源") > basement.index("</details>")
 
 
 def test_rigor_warning_may_have_h3_outside_basement(monkeypatch):

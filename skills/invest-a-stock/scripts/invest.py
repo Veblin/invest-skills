@@ -495,11 +495,57 @@ def _print_writing_aids(collection: dict) -> None:
               file=sys.stderr)
         for line in periods:
             print(f"   {line}", file=sys.stderr)
+    _print_research_context_aids(collection)
     constraints = _writing_constraints()
     if constraints:
         print("📏 写作约束（与最终 QC 同一规则表，error 优先）:", file=sys.stderr)
         for line in constraints:
             print(f"   {line}", file=sys.stderr)
+
+
+def _print_research_context_aids(collection: dict) -> None:
+    """W2 可比历史/问题事实的最小写作提示（不重复刷屏全部条目）。"""
+    try:
+        from lib.research_context import build_research_context, questions_for_role
+    except Exception:
+        return
+    try:
+        context = build_research_context(collection)
+    except Exception:
+        return
+    coverage = context.get("coverage") or {}
+    as_of = context.get("as_of") or "未判定"
+    cutoff = coverage.get("cutoff") or "未判定"
+    print(f"🧭 可比历史（W2 research_context；as_of={as_of}，cutoff={cutoff}）:",
+          file=sys.stderr)
+    wanted = ("financial.annual.", "financial.same_period.", "financial.ttm.")
+    shown = 0
+    for item in context.get("items") or []:
+        key = str(item.get("key") or "")
+        if not key.startswith(wanted) or key.endswith("_yoy"):
+            continue
+        label = str(item.get("label") or "")
+        if not any(word in label for word in ("营收", "净利润", "经营现金流", "毛利率")):
+            continue
+        display = item.get("display") or item.get("value")
+        if display in (None, "", []):
+            continue
+        print(f"   - {label}: {display}（{item.get('period') or '期间未标'}；"
+              "单期/两点差不得直接当趋势）", file=sys.stderr)
+        shown += 1
+        if shown >= 6:
+            break
+    questions = questions_for_role(context, "financial", limit=3)
+    if questions:
+        print("   待验证问题（不含新数字；先取证再写入结论）:", file=sys.stderr)
+        for q in questions:
+            print(f"   - {q.get('question')}", file=sys.stderr)
+    if not context.get("as_of"):
+        print("   ⚠️ 研究截止不可判定：未过滤未来披露，历史/最新期结论须标未验证。",
+              file=sys.stderr)
+    if context.get("gaps"):
+        print(f"   缺口 {len(context['gaps'])} 项（详见 research_context/gaps）",
+              file=sys.stderr)
 
 
 def _load_fixed_collection(args: argparse.Namespace) -> dict | None:
@@ -1218,19 +1264,58 @@ def cmd_validate_analysis(args: argparse.Namespace) -> int:
         Path(args.path), Path(args.draft) if args.draft else None)
     if payload is None:
         return 2
+    record = None
     if getattr(args, "collection_id", None) is not None:
         record = store_mod.get_collection(args.collection_id) if _HAS_STORE else None
         symbol = record.get("symbol") if record else ""
         errors = report_snapshot.validate(record, symbol,
                                           plan_hash=_plan_hash(args, symbol=symbol) if record else None)
         if not errors:
-            errors = report_snapshot.verify_facts(payload, record["raw_json"])
+            errors = report_snapshot.verify_facts(
+                payload, report_snapshot.disclosed_view(record["raw_json"]))
         if errors:
             for error in errors:
                 print(f"❌ {error}", file=sys.stderr)
             return 2
+    # W1：预渲染语义一致性（情景区间/现金流同期/分部完整表/未核预期/读取证据）。
+    # 有封存 collection 时核数据依赖；没有时如实标未验证，但可确定的文本/事实
+    # 矛盾仍为 error → rc 2。
+    if not _run_report_semantics(payload, record["raw_json"] if record else None):
+        return 2
     print(f"✅ analysis.json 校验通过（{len(payload)} 段）")
     return 0
+
+
+def _run_report_semantics(payload: list[dict], collection: dict | None) -> bool:
+    """运行 report_semantics；error → False（调用方返回 2）。
+
+    研究截止后才公告的财务行：先以 ``disclosed_view`` 做事实校验，防止把
+    未来盈利指标与旧报告期金额拼成「最新期」。封存体不改写。
+    """
+    try:
+        from lib.report_semantics import analyze as analyze_semantics
+    except Exception as exc:  # pragma: no cover — 分发缺模块时 fail loud
+        print(f"❌ report_semantics 不可用: {exc}", file=sys.stderr)
+        return False
+    if collection is not None:
+        view = report_snapshot.disclosed_view(collection)
+        if view is not collection:
+            fact_errors = report_snapshot.verify_facts(payload, view)
+            if fact_errors:
+                print("❌ analysis facts 引用了研究截止后尚未公告的报告期:", file=sys.stderr)
+                for error in fact_errors:
+                    print(f"  {error}", file=sys.stderr)
+                return False
+    findings = analyze_semantics(payload, collection)
+    errors = [f for f in findings if f.get("severity") == "error"]
+    warnings = [f for f in findings if f.get("severity") == "warning"]
+    for finding in errors:
+        loc = f"[{finding.get('section')}]" if finding.get("section") else ""
+        print(f"❌ {finding.get('rule_id')}{loc}: {finding.get('message')}", file=sys.stderr)
+    for finding in warnings:
+        loc = f"[{finding.get('section')}]" if finding.get("section") else ""
+        print(f"⚠️ {finding.get('rule_id')}{loc}: {finding.get('message')}", file=sys.stderr)
+    return not errors
 
 
 def _preflight_report(args: argparse.Namespace) -> int:
@@ -1263,7 +1348,9 @@ def _preflight_report(args: argparse.Namespace) -> int:
             return 2
         candidate = reports[0]
         findings = lint_mod.lint_file(candidate, profile="claude") if _HAS_LINT else []
-        qc = qc_file(candidate, fail_on="error")
+        # 与终稿同一 canonical profile：旧实现用 qc_file 默认 precommit，会跳过
+        # law6-* 等 error 级规则，预检与终稿标准不一致。
+        qc = qc_file(candidate, profile="claude", fail_on="error")
         print(format_qc_result(qc), file=sys.stderr)
         for finding in findings:
             print(f"lint {finding.rule_id}: {finding.message}", file=sys.stderr)
@@ -1330,7 +1417,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         if result is None:
             return 2
         if analysis_payload:
-            fact_errors = report_snapshot.verify_facts(analysis_payload, result)
+            fact_errors = report_snapshot.verify_facts(
+                analysis_payload, report_snapshot.disclosed_view(result))
             if fact_errors:
                 print("❌ analysis facts 与固定快照不一致:", file=sys.stderr)
                 for error in fact_errors:
@@ -1375,6 +1463,11 @@ def cmd_report(args: argparse.Namespace) -> int:
         # 渲染期不再联网补采——旧行为是渲染入口补采且不入库，连渲四次 = 四次同量联网）。
         result = collector.collect_all(args.symbol, dims, **_collect_kwargs(args),
                                        prepare_for_report=True)
+    # W1：渲染前语义一致性（固定快照/实时/续跑共用）。有 collection 时可核
+    # 同报告期现金流、分部完整表与已封存事实；error 不得进入渲染。
+    if analysis_payload and result is not None:
+        if not _run_report_semantics(analysis_payload, result):
+            return 2
     # 补挂的唯一落点：采集期已在 collect_all(prepare_for_report=True) 内完成；
     # 此处只兜 `--resume` 恢复出来的旧快照（可能缺 market_structure），且自带降级、
     # 数据已在时不重复取数。封存输入不论由 ID 还是 resume 选中，均只读。

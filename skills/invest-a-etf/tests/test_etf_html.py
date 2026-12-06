@@ -256,12 +256,77 @@ def test_md_missing_null_safe():
     assert 'class="sbi sbi-sub"' not in html  # 无 md → 无子项
 
 
+def _payload_with_research() -> dict:
+    """Anonymous payload carrying a minimal research block for order/coverage tests."""
+    p = _fixture_payload()
+    p["research"] = {
+        "question": "匿名测试问题：研究正文是否在仪表盘之前",
+        "coverage": {
+            "holdings_as_of": "2026-09-30",
+            "weight_pct": 15.2,
+            "note": "仅所选证券；不代表全组合",
+        },
+        "sources": [], "facts": [], "insights": [],
+    }
+    return p
+
+
+def test_md_article_before_dashboard():
+    """R24: with md, the real MD article must be after risk/hero and before KPI sections."""
+    html = render_etf_html(_payload_with_research(), md_text=MD_TEXT)
+    risk = html.index("风险提示")
+    hero = html.index('id="hero-summary"')
+    article = html.index('<article class="md-body">')
+    overview = html.index('<section id="overview"')
+    # Research body before the KPI hero and dashboard; only risk precedes it.
+    assert risk < article < hero < overview
+    segment = html[article:html.index("</article>", article)]
+    # Actual content, not a link/placeholder: real H1, source cell, tail risk.
+    assert "测试（600000）研究备忘" in segment
+    assert "渲染唯一串" in segment
+    assert "quote.price" in segment
+    assert "风险声明（尾部）" in segment
+    assert "本备忘录为测试文本，原文保留" in segment
+    # Research coverage card is part of the same early research section.
+    research = html.index('<section id="research">')
+    assert research < hero < overview
+    assert "经营证据链范围" in html[research:overview]
+    assert "匿名测试问题：研究正文是否在仪表盘之前" in html[research:overview]
+    assert "15.2" in html[research:overview]
+
+
+def test_no_md_keeps_snapshot_order():
+    """R24: without md, the existing data-snapshot layout is unchanged."""
+    html = render_etf_html(_fixture_payload())
+    assert html.index('<section id="overview"') < html.index('<section id="research">')
+    assert '<section id="research">' in html
+    assert '<article class="md-body">' in html
+
+
+def test_md_not_hidden_and_risk_refs_retained():
+    """The full MD is not collapsed/hidden; risk, refs and disclaimer remain."""
+    html = render_etf_html(_payload_with_research(), md_text=MD_TEXT)
+    assert "<details" not in html
+    assert "<template" not in html
+    article = html.index('<article class="md-body">')
+    segment = html[article:html.index("</article>", article)]
+    assert "quote.price" in segment
+    assert "风险声明（尾部）" in segment
+    assert "不构成任何投资建议" in html[html.index("风险提示"):html.index("风险提示") + 500]
+    assert '<section id="refs">' in html
+    assert html.index('<section id="refs">') > html.index('<section id="flows">')
+    assert html.index("免责声明") > html.index('<section id="refs">')
+
+
 # ── 头部摘要 hero ──
 
 
 def _hero_slice(html: str) -> str:
     start = html.index('id="hero-summary"')
-    end = html.index('<section id="overview"')
+    # R24: with md, the research section now sits between hero and overview;
+    # slice to the nearest following section, not unconditionally to overview.
+    ends = [html.index('<section id="research">'), html.index('<section id="overview"')]
+    end = min(x for x in ends if x > start)
     return html[start:end]
 
 

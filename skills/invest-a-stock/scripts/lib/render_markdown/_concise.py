@@ -792,9 +792,16 @@ def render_report_v3(collection: dict[str, Any], symbol: str, mode: str = "full"
         # 多行；§9.1 输出契约）；产业链/收益驱动假设/风格匹配/行业成功因素/
         # 增强提示下沉进审计底稿，不再与「重要发现」争夺首屏。
         # 整块迁移由 `_split_macro_block` 承担（多行元素前缀匹配 + 逐行形态兜底）。
+        # v0.3.3 实际产物验收（R16）：有 overview 分析时，宏观表与其自动状态
+        # 让位给核心判断，整块收进既有审计底稿；无 overview（含无 analysis）时
+        # 保留原快照首屏布局——数据快照不冒充成研究。判定只读 split_overview，
+        # 不改变下方 overview 的消费登记顺序。
         extras = _render_engine_extras(collection, macro_block=True)
         macro_lines, basement_extras = _split_macro_block(extras)
-        if macro_lines:
+        from lib.analysis_schema import split_overview as _split_overview
+        _has_overview = bool(_split_overview(analysis)[0])
+        macro_in_basement = bool(macro_lines and _has_overview)
+        if macro_lines and not macro_in_basement:
             parts.append("\n".join(macro_lines))
         _extras = _render_extras_block(collection, strict=strict)
         if _extras:
@@ -847,7 +854,8 @@ def render_report_v3(collection: dict[str, Any], symbol: str, mode: str = "full"
         #   ④ 审计底稿：目录 / 九模块 / 12 题 / DCF / 技术读数 / 引擎自检 /
         #      分析详情，收进**单层** `<details>`（`_full_mode_basement`）。
         # 均置于目录之前，使「结论先行」不受导航块干扰；无 analysis
-        # 时各层均返回空串（基线零 diff 保持）。
+        # 时各层均返回空串（基线零 diff 保持）。有 overview 时宏观块随
+        # basement_extras 一起进折内（见上方 macro_in_basement 判定）。
         # 顺序敏感：附录依赖宿主「消费登记」，故 sections 先求值，再入列
         #（`_render_analysis_appendix` 的调用必须晚于 sections 与 overview）。
         # 折外保留「引用来源」（引用入口）与免责 footer；不依赖 sections 尾部位置。
@@ -857,6 +865,8 @@ def render_report_v3(collection: dict[str, Any], symbol: str, mode: str = "full"
             _full_mode_identity_status(symbol, analysis, profile),
             _render_analysis_overview(analysis, collection),
             _full_mode_basement([
+                # R16：有 overview 时宏观表/自动状态在底稿折内（核心分析先于背景）。
+                *(["\n".join(macro_lines)] if macro_in_basement else []),
                 *basement_extras,
                 *sections,             # 目录 + 九模块 + 引擎自检附录
                 _render_analysis_appendix(analysis, collection),
@@ -916,8 +926,8 @@ def _render_analysis_overview(analysis: list[dict] | None,
     动机：full 底稿把最有价值的判断层放在文末，读者需读完全文才看到结论。
     前置后形成「5 分钟判断区 → 九模块数据底稿 → 其余分析注记」三层。
 
-    渲染体例与尾部注记同构（[事实]/[分析]/证据等级）——既满足 SOP-QC 的
-    「先事实后分析」结构要求，也让前置段可独立追溯。长度由 analysis.json
+    事实仍在同段前方供核对，有分析正文时默认折叠，读者先看到判断与逻辑。
+    保留 [事实]/[分析]/证据等级与来源，不截断正文。长度由 analysis.json
     的写作控制，渲染器不做截断（截断会静默丢来源标注）。
 
     无 overview 段 → 返回空串，brief/full 基线零 diff 保持。
@@ -945,7 +955,11 @@ def _render_analysis_overview(analysis: list[dict] | None,
         if title:
             lines += [f"## {title}", ""]
         if facts:
+            if amd:
+                lines += ["<details><summary>事实与核对</summary>", ""]
             lines += ["**[事实]**", "", facts, ""]
+            if amd:
+                lines += ["</details>", ""]
         if amd:
             lines += ["**[分析]**", "", amd, ""]
         if ev:

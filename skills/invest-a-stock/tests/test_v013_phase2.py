@@ -589,3 +589,67 @@ class TestCollectorPeerHelpers:
         assert r1 == r2
         assert "_v3_val_pct" not in c
         assert cache["result"] == r1
+
+
+def _c3_dims(*, ar=(None, None), inv=(1.8e8, 1.0e8),
+             ar_key="accounts_receiv", inv_key="inventory") -> dict:
+    """两期同报告期财务（最新 2025 年报 / 上年 2024 年报），供 C-③ 直测。"""
+    return {
+        "basic_info": {"data": {"name": "测试制造", "industry": "电气设备"}},
+        "financials": {"data": [
+            {"end_date": "20241231", "revenue": 1.0e9, "net_profit": 1.0e8,
+             "ocf": 1.2e8, ar_key: ar[1], inv_key: inv[1]},
+            {"end_date": "20251231", "revenue": 1.5e9, "net_profit": 1.5e8,
+             "ocf": 1.3e8, ar_key: ar[0], inv_key: inv[0]},
+        ]},
+    }
+
+
+class TestC3FieldLevelGaps:
+    """R16（2026-10-30 实际产物）：C-③ 缺口声明必须逐字段，不得把已有字段写成缺失。"""
+
+    @staticmethod
+    def _render(dims: dict) -> tuple[str, list[tuple[str, str, bool, str]]]:
+        from lib.render_markdown._v3 import (
+            _FundamentalsContext, _section_4c_financial_quality,
+        )
+
+        ctx = _FundamentalsContext(dims, {})
+        rows: list[tuple[str, str, bool, str]] = []
+        return "\n".join(_section_4c_financial_quality(ctx, rows)), rows
+
+    def test_missing_ar_keeps_inventory_and_does_not_claim_both_missing(self):
+        text, rows = self._render(_c3_dims(ar=(None, None), inv=(1.8e8, 1.0e8)))
+        assert "应收账款字段缺失（accounts_receiv/ar）" in text
+        assert "存货增速：**+80.00%**" in text
+        assert "缺少资产负债表应收/存货字段" not in text
+        assert "存货字段缺失" not in text
+        c3 = next(r for r in rows if r[0] == "C-③")
+        assert "应收缺" in c3[3] and "存货有" in c3[3]
+
+    def test_zero_prior_is_value_present_not_missing_field(self):
+        text, _ = self._render(_c3_dims(ar=(1.0e8, 0.0)))
+        assert "应收账款上期为非正值，增速不可算" in text
+        assert "应收账款字段缺失" not in text
+        assert "存货增速" in text
+
+    def test_aliases_ar_and_inventories_are_consumed(self):
+        text, _ = self._render(
+            _c3_dims(ar=(1.0e8, 0.8e8), ar_key="ar",
+                     inv=(1.9e8, 1.0e8), inv_key="inventories"))
+        assert "应收账款增速：**+25.00%**" in text
+        assert "存货增速：**+90.00%**" in text
+
+    def test_joint_ratio_names_missing_leg_but_keeps_available_one(self):
+        text, _ = self._render(_c3_dims(ar=(None, None), inv=(1.8e8, 1.0e8)))
+        assert "应收账款字段缺失（accounts_receiv/ar）" in text
+        assert "应收+存货/营收联合比例不可算（应收缺、存货可得、营收可得）" in text
+        assert "存货增速：**+80.00%**" in text
+        assert "应收、存货字段均缺失" not in text
+
+    def test_missing_inventory_names_joint_ratio_leg(self):
+        text, _ = self._render(_c3_dims(ar=(1.0e8, 0.8e8), inv=(None, None)))
+        assert "存货字段缺失（inventory/inventories）" in text
+        assert "应收+存货/营收联合比例不可算（应收可得、存货缺、营收可得）" in text
+        assert "应收账款字段缺失" not in text
+        assert "应收账款增速：**+25.00%**" in text

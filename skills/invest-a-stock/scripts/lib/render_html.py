@@ -672,15 +672,21 @@ def _html_events() -> str:
 </section>'''
 
 
-def _html_analysis(analysis: list[dict]) -> str:
-    from lib.analysis_schema import split_overview
+def _html_analysis_parts(analysis: list[dict]) -> tuple[str, str]:
+    """分析段的 HTML 两分区：``(overview 主阅读面, 其余段折叠)``。
+
+    v0.3.1 A4：与 md 同源分区——overview 段是主阅读面（平铺），其余分析段
+    收进可展开的底稿块。判定复用 md 侧的 ``split_overview``，两侧不会漂移。
+    R16（v0.3.3 实际产物）：两分区拆开返回，由调用方把 overview 放到数据段
+    之前，使其与 md「重要发现先于审计底稿」同序；其余段位置不变。
+    """
+    from lib.analysis_schema import EVENTS_HOST_KEYS, find_section, split_overview
     from lib.md_subset import MarkdownSubsetError, render_markdown
 
     if not analysis:
-        return ""
-    # v0.3.1 A4：与 md 同源分区——overview 段是主阅读面（平铺），其余分析段
-    # 收进可展开的底稿块。判定复用 md 侧的 `split_overview`，两侧不会漂移。
+        return "", ""
     overview, rest = split_overview(analysis)
+    event_host = find_section(analysis, EVENTS_HOST_KEYS)
 
     def _cards(secs: list[dict]) -> str:
         out = []
@@ -692,11 +698,21 @@ def _html_analysis(analysis: list[dict]) -> str:
                 ana_html = f'<div class="vnote">分析段 md 子集校验失败：{exc}</div>'
                 facts_html = ""
             mod = _html_mod.escape(str(sec.get("module", "x")), quote=True)
+            # 静态事件块被分析段替换后，侧栏的既有 #events 仍须可导航。
+            # 别名跟随真正的事件宿主，保留 analysis-* 原锚点；只发射一次。
+            event_anchor = '<span id="events" aria-hidden="true"></span>' if sec is event_host else ""
+            facts_block = facts_html
+            if facts_html and sec.get("analysis_md", "").strip() and any(sec is item for item in overview):
+                facts_block = (
+                    '<details class="analysis-facts"><summary>事实与核对</summary>'
+                    f'{facts_html}</details>'
+                )
             out.append(
+                event_anchor +
                 f'<section id="analysis-{mod}" data-module="{mod}">'
                 f'<div class="sh"><span class="st">{_html_mod.escape(str(sec.get("title", "分析")), quote=True)}</span>'
                 f'<span class="ss">证据：{_html_mod.escape(str(sec.get("evidence_tag", "")), quote=True)}</span></div>'
-                f'<div class="card">{facts_html}{ana_html}</div></section>'
+                f'<div class="card">{facts_block}{ana_html}</div></section>'
             )
         return "\n".join(out)
 
@@ -707,7 +723,13 @@ def _html_analysis(analysis: list[dict]) -> str:
             f'<summary>分析底稿（展开：其余 {len(rest)} 段分析）</summary>\n'
             f'{rest_html}\n</details>'
         )
-    return "\n".join(p for p in (_cards(overview), rest_html) if p)
+    return _cards(overview), rest_html
+
+
+def _html_analysis(analysis: list[dict]) -> str:
+    """兼容入口：overview + 其余分析段的完整 HTML。"""
+    overview_html, rest_html = _html_analysis_parts(analysis)
+    return "\n".join(p for p in (overview_html, rest_html) if p)
 
 
 # --- _html_refs ---
@@ -1581,7 +1603,9 @@ def render_html(collection: dict[str, Any], symbol: str, md_text: str | None = N
     from lib.analysis_schema import EVENTS_HOST_KEYS, find_section
     has_events_analysis = find_section(analysis, EVENTS_HOST_KEYS) is not None
     events_sec = "" if has_events_analysis else _html_events()
-    analysis_sec = _html_analysis(analysis)
+    # R16：overview 卡是主阅读面，先于行情/估值/财务等背景数据；其余分析段
+    # 仍在原位置折叠。无 analysis 时两串均为空，HTML 布局保持原样。
+    analysis_overview_sec, analysis_sec = _html_analysis_parts(analysis)
     identity_status = _html_full_mode_identity_status(symbol, mode, analysis, profile)
     refs_sec = _html_refs(ref_rows)
     risk_banner = _html_risk_banner()
@@ -1616,6 +1640,7 @@ def render_html(collection: dict[str, Any], symbol: str, md_text: str | None = N
 
 {risk_banner}
 {identity_status}
+{analysis_overview_sec}
 {overview}
 {valuation}
 {financials}

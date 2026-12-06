@@ -73,6 +73,48 @@ class TestReadabilityMetrics:
 """
         assert "readability-summary-elements" in _ids(_run_all(bad))
 
+    def test_container_heading_scans_child_cards_not_title_fragment(self):
+        """R16：`### 核心判断摘要` 不得被 `####` 子标题截成「摘要」四字。
+
+        旧实现从正则命中处切到下一个任意级标题，只读到容器标题残片；
+        现按同级/更高级标题取段，子卡片正文全部进入四要素判定。
+        """
+        md = """### 核心判断摘要
+
+#### 盈利结构
+
+营收 +10%[来源: engine]，因为规模效应；风险在于回款；分歧在于价格。
+"""
+        met = readability_metrics(md)
+        assert all(met["summary_elements"].values()), met["summary_elements"]
+
+    def test_reading_area_container_descends_to_adjacent_judgment(self):
+        """R16：`重要发现（5 分钟阅读区）` 容器与自拟 overview 判断句相邻时，
+        检查相邻判断段，而不是容器内的引用指针。"""
+        md = """## 重要发现（5 分钟阅读区）
+
+> 结论先行区：以下 1 段是本次分析的核心判断，数据底稿与其余分析注记见文末。
+
+## 判断句
+
+营收 +10%[来源: engine]，因为规模效应；风险在于回款；分歧在于价格。
+"""
+        met = readability_metrics(md)
+        assert all(met["summary_elements"].values()), met["summary_elements"]
+
+    def test_container_without_elements_still_flagged(self):
+        """R16 反例：容器/正文确实缺要素时仍报缺（不因标题形态放行）。"""
+        md = """### 核心判断摘要
+
+#### 盈利结构
+
+营收 +10%[来源: engine]，因为规模效应。
+"""
+        met = readability_metrics(md)
+        assert met["summary_elements"]["数据"] is True
+        assert met["summary_elements"]["风险"] is False
+        assert "readability-summary-elements" in _ids(_run_all(md))
+
 
 class TestConclusionEvidence:
     def test_missing_evidence_tag_flagged(self):
@@ -84,6 +126,70 @@ class TestConclusionEvidence:
 
     def test_sufficient_evidence_pass(self):
         assert conclusion_evidence_findings(_good_report()) == []
+
+
+_R19_TAG = "[证据强度: ⚠️ 中 🌐 多源 📅 报告期已注明 ✓✗]"
+
+
+class TestConclusionRenderMetadataR19:
+    """R19：render_insight.py 的固定包装/段尾元数据按逐字生产者格式豁免。
+
+    反例来自实际产物 300308 insight：`</details>`、`<details><summary>事实与核对
+    </summary>` 与 `模块：overview；证据等级：B [四维标签]` 被当实质断言。
+    豁免必须 fail-closed：只认整行常量/严格元数据语法，HTML 包装内的实质断言、
+    伪装元数据的额外语句、非法等级/四维标签仍报 error。
+    """
+
+    _TAG = _R19_TAG
+
+    @classmethod
+    def _md(cls, body: str, heading: str = "### 主判断：测试判断") -> str:
+        return heading + "\n\n" + body + "\n"
+
+    @classmethod
+    def _ids(cls, md: str) -> set[str]:
+        return {f["id"] for f in conclusion_evidence_findings(md)}
+
+    def test_render_insight_wrapper_and_metadata_exempt(self):
+        md = self._md(
+            "<details><summary>事实与核对</summary>\n\n"
+            "- 事实 [来源: 2025 年报 p24]\n\n"
+            f"模块：overview；证据等级：B {self._TAG}\n\n"
+            "</details>\n\n"
+            "正文判断 [来源: 2025 年报 p25]。"
+        )
+        assert conclusion_evidence_findings(md) == []
+
+    def test_quoted_metadata_without_facts_exempt(self):
+        md = self._md(
+            "> 模块：overview；证据等级：B\n\n"
+            "正文判断 [来源: 2025 年报 p25]。"
+        )
+        assert conclusion_evidence_findings(md) == []
+
+    @pytest.mark.parametrize("body", [
+        # 无来源实质断言：包装不改变断言身份
+        "<details><summary>事实与核对</summary>\n\n公司盈利持续改善\n\n</details>",
+        # 整行 HTML 包裹断言（不得以「包含 details」豁免）
+        "<details><summary>事实与核对</summary>公司盈利持续改善</details>",
+        "<details>公司盈利持续改善</details>",
+        "公司盈利持续改善</details>",
+        # 伪装元数据的额外实质语句（整行不再匹配紧限定格式）
+        f"模块：overview；证据等级：B {_R19_TAG} 公司盈利持续改善",
+        f"模块：overview；证据等级：B {_R19_TAG}；公司盈利持续改善",
+        "模块：overview；证据等级：B 公司盈利持续改善",
+        "模块：公司盈利持续改善",
+        # 非法等级/不完整四维标签：不享受元数据豁免
+        f"模块：overview；证据等级：Z {_R19_TAG}",
+        "模块：overview；证据等级：B [证据强度: ✅ 强]",
+    ])
+    def test_noncanonical_wrapper_or_metadata_still_flagged(self, body: str):
+        ids = self._ids(self._md(body))
+        assert any(x.startswith("wording-conclusion-evidence") for x in ids), (body, ids)
+
+    def test_details_marker_alone_still_flagged(self):
+        ids = self._ids(self._md("<details>\n\n正文判断 [来源: 年报]。"))
+        assert "wording-conclusion-evidence" in ids
 
 
 class TestConclusionEvidenceR12:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import logging
 import math
+import re
 import sys
 import threading
 import time
@@ -651,6 +652,42 @@ def _aggregate_sellside_price_range(
     return out
 
 
+def _research_date_key(value: Any) -> str:
+    """研报日期归一为可排序字符串；NaN/None/混合类型不参与排序。"""
+    if value is None:
+        return ""
+    try:
+        if isinstance(value, float) and value != value:  # NaN
+            return ""
+    except TypeError:
+        pass
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "nat"}:
+        return ""
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return digits or text
+
+
+def _research_quarter_key(value: Any) -> str:
+    """预测期/报告期键归一为字符串；NaN 不进入键。"""
+    if value is None:
+        return "unknown"
+    try:
+        if isinstance(value, float) and value != value:
+            return "unknown"
+    except TypeError:
+        pass
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "nat"}:
+        return "unknown"
+    return text
+
+
+def _forecast_year(quarter: str) -> int | None:
+    m = re.search(r"(20\d{2})", str(quarter or ""))
+    return int(m.group(1)) if m else None
+
+
 def _summarize_research(tushare_rc: list[dict] | None,
                         tushare_fc: list[dict] | None,
                         akshare_rc: list[dict] | None) -> dict:
@@ -659,6 +696,10 @@ def _summarize_research(tushare_rc: list[dict] | None,
     优先使用 Tushare report_rc（含评级和目标价），
     其次使用 Tushare forecast（仅业绩预告），
     最后使用 akshare。
+
+    W1-5 修复：日期/预测期先归一为字符串再排序（NaN 与 str 混排会 TypeError），
+    数值先过 ``safe_float``（NaN 不参与均值），并区分**记录数**与**机构数**。
+    统计日期（as_of）随各预测期输出，供报告标注样本与口径。
     """
     summary = {
         "latest_ratings": [],       # 最新卖方评级
@@ -668,57 +709,79 @@ def _summarize_research(tushare_rc: list[dict] | None,
         "company_guidance": None,   # 公司自身业绩预告
         "source": None,
         "status": "no_data",
+        "as_of": None,
+        "n_records": 0,
+        "n_orgs": 0,
         "summary_text": "",
     }
 
     # Tier 1: Tushare report_rc (含评级+目标价)
     if tushare_rc:
-        # 取最新（按 report_date 排序）
-        latest = sorted(tushare_rc, key=lambda r: r.get("report_date", ""), reverse=True)
+        # 取最新（日期归一后排序；缺失日期排在最后，不参与“最新”）
+        latest = sorted(tushare_rc, key=lambda r: _research_date_key(r.get("report_date")),
+                        reverse=True)
+        as_of = _research_date_key(latest[0].get("report_date")) if latest else ""
         # 提取评级
         ratings = [
             {"org": r.get("org_name"), "rating": r.get("rating"),
-             "report_date": r.get("report_date")}
+             "report_date": _research_date_key(r.get("report_date"))}
             for r in latest if r.get("rating")
         ]
         summary["latest_ratings"] = ratings[:10]  # 取前10条
+        summary["n_records"] = len(latest)
+        summary["n_orgs"] = len({str(r.get("org_name")).strip()
+                                 for r in latest if r.get("org_name")})
+        summary["as_of"] = as_of or None
 
         # 提取卖方预期价位
         prices = [
-            (r.get("max_price"), r.get("min_price"))
+            (safe_float(r.get("max_price")), safe_float(r.get("min_price")))
             for r in latest
-            if r.get("max_price") is not None or r.get("min_price") is not None
+            if safe_float(r.get("max_price")) is not None
+            or safe_float(r.get("min_price")) is not None
         ]
         if prices:
             summary["target_price_range"] = _aggregate_sellside_price_range(prices)
 
-        # 提取 EPS 预测（按报告期聚合）
-        eps_by_quarter = {}
+        # 提取 EPS 预测（按报告期聚合；NaN 值不进入均值）
+        eps_by_quarter: dict[str, list[tuple[float, str]]] = {}
         for r in latest:
-            q = r.get("quarter") or r.get("report_type", "") or "unknown"
-            eps = r.get("eps")
-            if eps is not None:
-                if q not in eps_by_quarter:
-                    eps_by_quarter[q] = []
-                eps_by_quarter[q].append(eps)
+            q = _research_quarter_key(r.get("quarter") or r.get("report_type"))
+            eps = safe_float(r.get("eps"))
+            if eps is None:
+                continue
+            eps_by_quarter.setdefault(q, []).append((eps, str(r.get("org_name") or "")))
         summary["eps_forecasts"] = [
-            {"quarter": q, "avg_eps": round(sum(vs) / len(vs), 4),
-             "n_analysts": len(vs)}
+            {
+                "quarter": q,
+                "forecast_year": _forecast_year(q),
+                "avg_eps": round(sum(v for v, _ in vs) / len(vs), 4),
+                "max_eps": round(max(v for v, _ in vs), 4),
+                "min_eps": round(min(v for v, _ in vs), 4),
+                "n_analysts": len(vs),
+                "n_orgs": len({org for _, org in vs if org}),
+                "as_of": as_of or None,
+            }
             for q, vs in sorted(eps_by_quarter.items())
         ]
 
         # 提取净利润预测（NP 字段，万元→亿元）
-        np_by_quarter = {}
+        np_by_quarter: dict[str, list[tuple[float, str]]] = {}
         for r in latest:
-            q = r.get("quarter") or "unknown"
-            np_val = r.get("np")
-            if np_val is not None:
-                if q not in np_by_quarter:
-                    np_by_quarter[q] = []
-                np_by_quarter[q].append(np_val)
+            q = _research_quarter_key(r.get("quarter"))
+            np_val = safe_float(r.get("np"))
+            if np_val is None:
+                continue
+            np_by_quarter.setdefault(q, []).append((np_val, str(r.get("org_name") or "")))
         summary["profit_forecasts"] = [
-            {"quarter": q, "avg_np_100m": round(sum(vs) / len(vs) / WAN_PER_YI, 2),
-             "n_analysts": len(vs)}
+            {
+                "quarter": q,
+                "forecast_year": _forecast_year(q),
+                "avg_np_100m": round(sum(v for v, _ in vs) / len(vs) / WAN_PER_YI, 2),
+                "n_analysts": len(vs),
+                "n_orgs": len({org for _, org in vs if org}),
+                "as_of": as_of or None,
+            }
             for q, vs in sorted(np_by_quarter.items())
         ]
 
@@ -731,15 +794,16 @@ def _summarize_research(tushare_rc: list[dict] | None,
             1 for r in ratings
             if "买" in str(r.get("rating", "")) and "卖" not in str(r.get("rating", ""))
         )
+        org_note = f"{summary['n_orgs']} 家机构/共 {summary['n_records']} 条记录" if summary["n_orgs"] else f"{n_ratings} 条记录"
         if summary["target_price_range"]:
             tp = summary["target_price_range"]
             summary["summary_text"] = (
-                f"近半年 {n_ratings} 条机构评级（{bullish} 条偏多），"
+                f"近半年 {org_note}（{bullish} 条偏多），"
                 f"卖方预期价位 {tp['min']}–{tp['max']} 元"
             )
         else:
             summary["summary_text"] = (
-                f"近半年 {n_ratings} 条机构评级（{bullish} 条偏多），无公开价位预期"
+                f"近半年 {org_note}（{bullish} 条偏多），无公开价位预期"
             )
         return summary
 
@@ -901,7 +965,21 @@ def collect_research(symbol: str) -> dict:
     tushare_rc = next((r.data for r in results if r.source == "tushare.report_rc" and r.success), None)
     tushare_fc = next((r.data for r in results if r.source == "tushare.forecast" and r.success), None)
     akshare_rc = next((r.data for r in results if r.source == "akshare.research" and r.success), None)
-    summary = _summarize_research(tushare_rc, tushare_fc, akshare_rc)
+    try:
+        summary = _summarize_research(tushare_rc, tushare_fc, akshare_rc)
+    except Exception as exc:  # 汇总失败不得吞掉已成功的原始源
+        logger.warning("collect_research/summary: %s", exc)
+        summary = {
+            "latest_ratings": [], "target_price_range": None, "eps_forecasts": [],
+            "profit_forecasts": [], "company_guidance": None, "source": None,
+            "status": "summary_failed", "error": str(exc),
+            "as_of": None, "n_records": 0, "n_orgs": 0, "summary_text": "",
+            "raw_counts": {
+                "tushare.report_rc": len(tushare_rc or []),
+                "tushare.forecast": len(tushare_fc or []),
+                "akshare.research": len(akshare_rc or []),
+            },
+        }
 
     dim = DimensionResult("research", results)
     dim_dict = dim.to_legacy_dict()

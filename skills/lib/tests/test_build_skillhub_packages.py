@@ -799,6 +799,10 @@ def test_mandated_qc_tool_packaged_and_runnable(tmp_path):
     assert (lib / "report_qc.py").is_file(), "report_qc 未进包"
     assert (lib / "lint.py").is_file(), "lint（动态加载目标）未进包"
     assert (lib / "codes.py").is_file(), "codes（report_qc 依赖）未进包"
+    # W1/v0.3.3：report_qc 经 _invest_lib.report_semantics 动态加载语义检查，
+    # 静态 import 闭包抓不到，须由 MANDATED_TOOLS.deps 显式带入。
+    assert (lib / "report_semantics.py").is_file(), "report_semantics（动态加载目标）未进包"
+    assert (lib / "financial_periods.py").is_file(), "financial_periods（截止/修订唯一实现）未进包"
     assert (dst / "scripts/references/compliance_rules.yaml").is_file(), "规则数据未随包"
 
     md = (dst / "SKILL.md").read_text(encoding="utf-8")
@@ -810,7 +814,10 @@ def test_mandated_qc_tool_packaged_and_runnable(tmp_path):
         f"import sys; sys.path.insert(0, r'{lib}')\n"
         "import report_qc\n"
         "rules = report_qc._load_lint_module().load_rules()\n"
-        "print('OK', len(rules))\n"
+        "sem = report_qc._load_stock_module('report_semantics')\n"
+        "fp = report_qc._load_stock_module('financial_periods')\n"
+        "print('OK', len(rules), isinstance(sem.analyze(None, None), list),\n"
+        "      fp.cutoff_date({'fetched_at': '2026-10-29T13:00:00+00:00'}))\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert proc.returncode == 0, f"包内动态加载失败:\n{proc.stderr[-2000:]}"

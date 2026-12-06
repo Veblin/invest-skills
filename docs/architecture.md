@@ -134,7 +134,7 @@ diagnose → plan → collect --report-ready（采集并封存报告输入 → S
 
 ### 4.8 lint 合规体系
 
-规则外置在 `scripts/references/compliance_rules.yaml`（**73 条**，Python 计数 `- id:` 行数）：A1 买卖建议/目标价、D3 左右侧断言、禁止词（崩盘/极度高估/「往往」）、估值分位规范（分位必伴中位数、亏损标的标注）、[事实]/[分析] 结构与证据标签缺失、D4 标题规范、点位引用红线（wording-level-* 6 条 error 级）等。三 profile：`claude`（全量）/ `precommit`（钩子阻断）/ `engine`（措辞+文件名）。
+规则外置在 `scripts/references/compliance_rules.yaml`（**77 条**，Python 计数 `- id:` 行数；v0.3.3 W1 新增交易动作/机会/占位/未核推导四条）：A1 买卖建议/目标价、D3 左右侧断言、禁止词（崩盘/极度高估/「往往」）、估值分位规范（分位必伴中位数、亏损标的标注）、[事实]/[分析] 结构与证据标签缺失、D4 标题规范、点位引用红线（wording-level-* 6 条 error 级）等。三 profile：`claude`（全量）/ `precommit`（钩子阻断）/ `engine`（措辞+文件名）。
 
 ## 5. 共享层（skills/lib）
 

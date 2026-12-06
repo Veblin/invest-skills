@@ -888,7 +888,7 @@ class TestMacroBlockFirstScreenExtraction:
     """full 首屏提取：多行块整块迁移，不漏行进审计底稿（验收硬条）。"""
 
     @staticmethod
-    def _render_full(macro_ctx: dict) -> str:
+    def _render_full(macro_ctx: dict, analysis: list[dict] | None = None) -> str:
         import sys
         from pathlib import Path
         scripts = Path(__file__).resolve().parent.parent / "scripts"
@@ -901,7 +901,7 @@ class TestMacroBlockFirstScreenExtraction:
         from lib.render_markdown._concise import render_report_v3
         coll = collection_v2_minimal()
         coll["macro_context"] = macro_ctx
-        return render_report_v3(coll, "600176", mode="full")
+        return render_report_v3(coll, "600176", mode="full", analysis=analysis)
 
     def test_block_on_surface_and_not_in_basement(self):
         md = self._render_full(_macro_300308_like())
@@ -914,6 +914,28 @@ class TestMacroBlockFirstScreenExtraction:
         # 多行块不得漏行到正文（底稿）
         assert "宏观情景" not in basement
         assert "| 分组 | 指标 |" not in basement
+
+    def test_block_moves_into_basement_when_analysis_overview_present(self):
+        """R16：有 overview 分析时宏观表让位给核心判断，整块进既有审计折叠。"""
+        analysis = [{
+            "module": "overview", "position": "overview", "title": "核心判断句",
+            "facts_md": "事实 [来源: engine]", "analysis_md": "分析",
+            "evidence_tag": "B",
+        }]
+        md = self._render_full(_macro_300308_like(), analysis=analysis)
+        surface = md[: md.index("<details>")]
+        basement = md[md.index("<details>"):]
+        assert "**[宏观情景]**" not in surface
+        assert "| 分组 | 指标 |" not in surface
+        assert "**[宏观情景]**" in basement
+        assert "| 海外 | USDCNY | 6.70 | 人民币偏强" in basement
+        assert "未获取：PPI" in basement
+        # 核心判断区仍在折外，且早于审计底稿
+        assert "## 重要发现（5 分钟阅读区）" in surface
+        assert "核心判断句" in surface
+        assert md.index("## 重要发现（5 分钟阅读区）") < md.index("<details>")
+        # 不丢内容：宏观块只出现一次
+        assert md.count("**[宏观情景]**") == 1
 
     def test_marker_appears_exactly_once(self):
         md = self._render_full(_macro_300308_like())

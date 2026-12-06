@@ -551,6 +551,36 @@ class TestFullReviewAnalysisSameSource:
         assert "判断一" in md and "判断二" in md, "分析正文不得丢失"
         assert "判断一" in html and "判断二" in html, "html 分析卡不得丢失"
 
+    def test_analysis_overview_precedes_market_data_sections(self):
+        """R16：MD/HTML 同序——overview 判断卡先于行情/估值/财务等背景数据，
+        其余分析段仍在原位置折叠；无 analysis 时布局不变。"""
+        from lib.render import render_html
+
+        analysis = [
+            {"module": "overview", "title": "首要判断",
+             "facts_md": "事实一 [来源: engine]", "analysis_md": "判断一",
+             "evidence_tag": "B", "position": "overview"},
+            {"module": "thesis", "title": "假设检验",
+             "facts_md": "事实二 [来源: engine]", "analysis_md": "判断二",
+             "evidence_tag": "B", "position": "analysis"},
+        ]
+        html = render_html(collection_v2_minimal(), "600176",
+                           mode="full", analysis=analysis)
+        overview_at = html.index('data-module="overview"')
+        # 大块事实表仍可核对，默认折内；打开页面先读判断，不能只移动外层卡片。
+        assert '<summary>事实与核对</summary>' in html
+        assert html.index("事实一") < html.index("</details>") < html.index("判断一")
+        from lib.render import render_report_v3
+        md = render_report_v3(collection_v2_minimal(), "600176", analysis=analysis)
+        assert '<details><summary>事实与核对</summary>' in md
+        assert md.index("事实一") < md.index("</details>") < md.index("判断一")
+        assert overview_at < html.index('id="overview"')      # 行情快照
+        assert overview_at < html.index('id="valuation"')
+        assert overview_at < html.index('id="financials"')
+        assert overview_at < html.index('id="events"')
+        # 其余分析段仍在数据段之后折叠（不被误挪到首屏）
+        assert html.index('data-module="thesis"') > html.index('id="events"')
+
     def test_events_static_placeholder_hidden_when_analysis_provided(self):
         """analysis 提供 events 段 → 静态「待填写」占位 section 隐藏（旧实现
         死块永不填充与真卡并存）。"""
@@ -599,6 +629,8 @@ class TestFullReviewAnalysisSameSource:
         assert "分类复核结论XYZ" in md
         html = render_html(coll, "600176", analysis=analysis)
         assert "待 Claude 分析阶段填写" not in html, f"{key}: html 仍渲染静态占位"
+        assert html.count('id="events"') == 1, f"{key}: 侧栏事件链接必须有唯一目标"
+        assert f'id="analysis-{key}"' in html, "分析段原锚点须继续可用"
 
     def test_no_analysis_md_unchanged(self):
         """无 analysis → md 无注记节（基线零增）。
