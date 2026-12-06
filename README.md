@@ -1,5 +1,7 @@
 # invest-skills — 可复核的 A 股研究技能集
 
+> **维护状态说明（2026-12）**：本项目已完成阶段性探索（当前版本 `v0.3.2`），**即日起暂停更新**。现有代码、文档、离线测试与历史发布包保持原样开放，可供学习与参考；不再承接新功能需求或平台适配。
+
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.12+-blue.svg" alt="Python 3.12+" /></a>
@@ -16,6 +18,8 @@
 
 <details>
 <summary><b>English</b></summary>
+
+> **Maintenance Notice (2026-12)**: This project has concluded its current phase at `v0.3.2` and is **paused for further updates**. Existing code, documentation, tests, and releases remain available as-is for reference and learning.
 
 **invest-skills** provides eight open-source Agent Skills for A-share and Hong Kong stock research, ETFs, market context and screening. It builds a traceable, recalculable and reviewable evidence chain: Python collects data and computes metrics; AI writes evidence-linked analysis; conflicts and missing data remain visible; reports undergo automated checks and human review.
 
